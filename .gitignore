@@ -7,5 +7,3 @@ debug_*
 *.db
 *.db-journal
 AUDIT.md
-singlefile/AUDIT.md
-singlefile/

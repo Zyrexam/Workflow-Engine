@@ -40,7 +40,6 @@ Everything below is in `go test`/`go test -race` (including property tests). Not
 - **JSON config.** `-config`. `timeout_seconds`, `max_attempts`. Handler binding. Validation. String or object steps.
 - **Pure Go.** No C toolchain. Linux, darwin, windows builds.
 - **Persistence.** WAL, `busy_timeout`, `foreign_keys`, `synchronous=NORMAL`, single connection. Forward schema migration. `CreateRun`, `CompleteStep` transactional. `Ping`.
-- **Single-file variant.** `singlefile/main.go`, self-contained subset. Local-only.
 
 ## Quick start
 

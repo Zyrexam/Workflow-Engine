@@ -30,6 +30,7 @@ func run(argv []string) int {
 	dbPath := fs.String("db", "db/state.db", "path to the SQLite state database")
 	configPath := fs.String("config", "", "path to a JSON workflow config file")
 	timeout := fs.Duration("timeout", 0, "overall run deadline (e.g. 30s); 0 = none")
+	recoverOnStartup := fs.Bool("recover-on-startup", false, "resume incomplete runs before starting")
 	jsonOut := fs.Bool("json", false, "machine-readable JSON output")
 	logLevel := fs.String("log-level", "info", "log level: debug|info|warn|error")
 	quiet := fs.Bool("quiet", false, "suppress logs (stderr)")
@@ -65,7 +66,7 @@ func run(argv []string) int {
 	switch cmd {
 	case "run":
 		err = requireArg(rest, 1, func(arg string) error {
-			return runCmd(ctx, out, *dbPath, *configPath, *timeout, arg)
+			return runCmd(ctx, out, *dbPath, *configPath, *timeout, arg, *recoverOnStartup)
 		})
 	case "resume":
 		err = resumeFlagCmd(ctx, out, *dbPath, *configPath, *timeout, rest)
@@ -123,7 +124,7 @@ func exitErr(err error, out output) int {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
-  workflow [flags] run <workflow-name>
+  workflow [flags] run <workflow-name> [-recover-on-startup]
   workflow [flags] resume <run-id> [-force]
   workflow [flags] recover [-limit N]
   workflow [flags] recover-failed
@@ -213,7 +214,7 @@ func buildRegistry(configPath string) (*engine.Registry, error) {
 	return reg, nil
 }
 
-func runCmd(ctx context.Context, out output, dbPath, configPath string, timeout time.Duration, workflowName string) error {
+func runCmd(ctx context.Context, out output, dbPath, configPath string, timeout time.Duration, workflowName string, recoverOnStartup bool) error {
 	reg, err := buildRegistry(configPath)
 	if err != nil {
 		return err
@@ -225,6 +226,13 @@ func runCmd(ctx context.Context, out output, dbPath, configPath string, timeout 
 	defer st.Close()
 
 	w := &engine.Worker{Store: st, Reg: reg, RunTimeout: timeout}
+	if recoverOnStartup {
+		if errs, rerr := w.ResumeAllIncomplete(ctx, 0); rerr != nil {
+			return rerr
+		} else if len(errs) > 0 {
+			slog.Warn("recover-on-startup: some runs failed to resume", "count", len(errs))
+		}
+	}
 	runID, execErr := w.Execute(ctx, workflowName)
 	if runID != 0 {
 		if r, gerr := st.GetRun(runID); gerr == nil {

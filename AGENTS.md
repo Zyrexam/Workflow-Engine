@@ -4,7 +4,6 @@ A durable, resumable workflow engine in Go. **Code is the source of truth.**
 
 ## Layout
 - `cmd/workflow` — CLI (thin). `internal/engine` — orchestration. `internal/store` — SQLite persistence.
-- `singlefile/main.go` — self-contained single-file mirror (local-only, subset). `internal/` import-protected.
 - `go.mod`, `SPEC.md`, `README.md`, `go-guide.md`, `examples/`.
 
 ## Invocation (@poteto-mode, always applied)
