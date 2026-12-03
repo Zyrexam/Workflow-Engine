@@ -342,3 +342,42 @@ func TestEventsPersisted(t *testing.T) {
 		}
 	}
 }
+
+func TestPropFailStepRecordsDeadLetter(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	reg.Register(Workflow{Name: "wf", Steps: []Step{{Name: "s", Fn: func(ctx context.Context) error { return errors.New("x") }}}})
+	w := &Worker{Store: s, Reg: reg, Retry: &RetryPolicy{MaxAttempts: 1, Sleep: noopSleep}}
+	id, err := w.Execute(context.Background(), "wf")
+	if err == nil {
+		t.Fatal("expected failure")
+	}
+	dlq, _ := s.ListDeadLettersForRun(id)
+	if len(dlq) != 1 {
+		t.Fatalf("dlq len=%d", len(dlq))
+	}
+	if dlq[0].Step != "s" || dlq[0].Attempts != 1 || dlq[0].Reason == "" {
+		t.Fatalf("dlq entry=%+v", dlq[0])
+	}
+}
+
+func TestRecoverFailed(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	reg.Register(Workflow{Name: "wf", Steps: []Step{{Name: "a", Fn: func(ctx context.Context) error { return nil }}}})
+	id, _ := s.CreateRun("wf", []string{"a"})
+	s.SetStepProgress(id, 0, store.StepStatusFailed, 1, "x")
+	s.SetRunStatus(id, store.RunStatusFailed)
+	s.RecordDeadLetter(id, "wf", "a", 0, 1, store.DLQExhausted, "x")
+	errs, err := (&Worker{Store: s, Reg: reg}).RecoverFailed(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(errs) != 0 {
+		t.Fatalf("errs=%v", errs)
+	}
+	r, _ := s.GetRun(id)
+	if r.Status != store.RunStatusCompleted {
+		t.Fatalf("not recovered: %s", r.Status)
+	}
+}

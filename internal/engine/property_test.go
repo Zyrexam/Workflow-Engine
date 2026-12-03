@@ -158,7 +158,7 @@ func TestPropErrStepFailedWrapsBoth(t *testing.T) {
 	w := &Worker{Store: s, Reg: reg, Retry: &RetryPolicy{MaxAttempts: 1, Sleep: noopSleep}}
 	checkProp(t, "failStep.doubleWrap", func(msg string) bool {
 		inner := errors.New(msg)
-		err := w.failStep(w.log(), 1, "wf", 0, "step", 1, time.Nanosecond, inner)
+		err := w.failStep(w.log(), 1, "wf", 0, "step", 1, time.Nanosecond, "test", inner)
 		return errors.Is(err, ErrStepFailed) && errors.Is(err, inner) && err.Error() != ""
 	})
 }

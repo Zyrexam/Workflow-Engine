@@ -73,6 +73,10 @@ func run(argv []string) int {
 		})
 	case "recover", "resume-all":
 		err = recoverCmd(ctx, out, *dbPath, *configPath, *timeout, rest)
+	case "recover-failed":
+		err = recoverFailedCmd(ctx, out, *dbPath, *configPath, *timeout, rest)
+	case "dlq":
+		err = dlqCmd(out, *dbPath, rest)
 	case "status":
 		err = requireArg(rest, 1, func(arg string) error {
 			return statusCmd(out, *dbPath, arg)
@@ -120,6 +124,8 @@ func usage() {
   workflow [flags] run <workflow-name>
   workflow [flags] resume <run-id>
   workflow [flags] recover [-limit N]
+  workflow [flags] recover-failed
+  workflow [flags] dlq
   workflow [flags] status <run-id>
   workflow [flags] events <run-id>
   workflow [flags] list [-status S] [-limit N] [-offset N]
@@ -454,6 +460,62 @@ func eventsCmd(out output, dbPath, runIDArg string) error {
 			line += " error=" + e.Error
 		}
 		fmt.Println(line)
+	}
+	return nil
+}
+
+func recoverFailedCmd(ctx context.Context, out output, dbPath, configPath string, timeout time.Duration, rest []string) error {
+	reg, err := buildRegistry(configPath)
+	if err != nil {
+		return err
+	}
+	st, err := openStore(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	w := &engine.Worker{Store: st, Reg: reg, RunTimeout: timeout}
+	errs, err := w.RecoverFailed(ctx, 0)
+	if err != nil {
+		return err
+	}
+	if out.json {
+		b, _ := json.Marshal(map[string]any{"errors": errs})
+		fmt.Println(string(b))
+	} else {
+		fmt.Printf("recover-failed; %d error(s)\n", len(errs))
+		for id, e := range errs {
+			fmt.Printf("  run %d: %v\n", id, e)
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%d run(s) failed to recover", len(errs))
+	}
+	return nil
+}
+
+func dlqCmd(out output, dbPath string, rest []string) error {
+	st, err := openStore(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	letters, err := st.ListDeadLetters(100)
+	if err != nil {
+		return err
+	}
+	if out.json {
+		b, _ := json.Marshal(letters)
+		fmt.Println(string(b))
+		return nil
+	}
+	if len(letters) == 0 {
+		fmt.Println("no dead letters")
+		return nil
+	}
+	for _, d := range letters {
+		fmt.Printf("dlq=%d run=%d %s step=%s(%d) attempts=%d reason=%s error=%s\n",
+			d.ID, d.RunID, d.Workflow, d.Step, d.StepIndex, d.Attempts, d.Reason, d.Error)
 	}
 	return nil
 }

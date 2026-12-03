@@ -3,38 +3,34 @@
 A durable, resumable workflow engine in Go. **Code is the source of truth.**
 
 ## Layout
-- `cmd/workflow` — CLI (thin); `internal/engine` — orchestration; `internal/store` — SQLite persistence.
-- `singlefile/main.go` — self-contained single-file mirror (local-only).
-- `go.mod`, `SPEC.md`, `README.md`, `go-guide.md`.
+- `cmd/workflow` — CLI (thin). `internal/engine` — orchestration. `internal/store` — SQLite persistence.
+- `singlefile/main.go` — self-contained single-file mirror (local-only, subset). `internal/` import-protected.
+- `go.mod`, `SPEC.md`, `README.md`, `go-guide.md`, `examples/`.
 
-## Build / verify
-```bash
-go build ./... && go vet ./...
-go test ./... -count=1
-go test -race ./...
-gofmt -l .
-```
-Go `modernc.org/sqlite` (pure Go, no CGO). Match `gofmt`, `go vet`. Every bug fixed needs a regression test; don't break existing tests.
+## Invocation
+- `poteto-mode`: if available in your environment, invoke it first and follow its playbooks (bug→bug-fix, PR→babysit/shipping/opening-a-pr, feature→feature, read-only→investigation). It is not present in this harness. Per-role subagent models from pstack; don't pick ad-hoc.
+
+## Project discovery
+- Read `go.mod`, `Makefile`, `.github/workflows`, existing layout/naming/error patterns; use exact format/lint/typecheck/test commands. Never copy workarounds; fix root causes, not symptoms; no broad `catch`, unchecked casts, or arbitrary sleeps.
+
+## Source of truth, no-comments
+- Code, strict types, tests = single source of truth. Stale docs and comments never are. **"Done" = lint + test green**, not anything written in a doc/comment/`AGENTS.md`. Turn repeated mistakes into lint rules, types, or tests.
+- **Minimal comments.** Only a non-obvious *why* (constraint, gotcha, tradeoff, crash-safety, "why not X"). No "what"/restatement of code/names/signatures/control-flow, no banner/section noise, no commented-out code. Keep `//go:`, `//nolint`, `//export`, license, safety annotations. Prefer clearer names + smaller funcs + types + tests.
 
 ## Conventions
-- Idiomatic Go: small funcs, clear names, `error` last, `%w` wrapping, `errors.Is/As`, typed sentinels (`ErrX`), `context` first arg, `defer`, no `panic`, `slog`.
-- Single-process engine; no distributed workers. **Steps must be idempotent** (at-least-once, not exactly-once).
-- Keep `CreateRun`/`CompleteStep` transactional; preserve atomic `ClaimRunForResume`, lease liveness, `SetRunStatus`, `SetStepProgress`, `Resume` semantics.
-- Scope non-goals: no exactly-once, UI, cron, multi-tenant.
+- Idiomatic Go: small funcs, clear names, `error` last, `%w`, `errors.Is/As`, typed sentinels, `context` first arg, `defer`, no `panic`, `slog`. `gofmt` + `go vet`. `modernc.org/sqlite`, pure Go, no CGO.
+- **Single process; no distributed workers.** **Steps must be idempotent** (at-least-once, not exactly-once). Non-goals: exactly-once, UI, cron, multi-tenant.
+- Keep `CreateRun`/`CompleteStep` transactional; preserve atomic `ClaimRunForResume`, lease liveness, `SetRunStatus`, `SetStepProgress`, `Resume`, event-log, DLQ semantics. Don't break existing tests.
 
-## no-comments
-- Keep comments **minimal**. Only comment a non-obvious **why** (constraint, gotcha, tradeoff, crash-safety, "why not X").
-- **Do not** state what a file, package, type, or function does, or restate code, names, signatures, or control flow. Names + structure + tests carry meaning.
-- Prefer clearer names, smaller functions, types, tests over comments. No banner/section noise, no commented-out code, no "what" comments.
-- Keep `//go:`, `//nolint`, `//export`, license, and safety annotations.
-- `gofmt`, `go vet`, `go test`, `go test -race` clean.
+## Every bug needs a property test
+- Turn **every bug fixed** into a **property test**, not just a one-off regression: invariant over generated inputs; both directions (holds-for-valid / rejected-invalid); no panic; boundary + unicode + huge-int safe. Stdlib `testing/quick.Check`, `testing.F`; `*_test.go`; `TestProp*`. Keep the regression too.
+- Bug fixes need a regression test that **fails without the fix, passes with it**. Before any number, verify it.
 
-## every-bug-needs-a-property-test
-- Turn **every bug fixed into a property test**, not just a one-off regression: assert an invariant over many generated inputs. Stdlib `testing/quick.Check`, `testing.F` fuzz; keep `*_test.go`. Name `TestProp*`.
-- Cover both directions: invariant holds for all valid inputs; rejected for invalid; no panic; boundary + unicode + huge ints safe.
-- Regression for a specific incident stays, but add the general property too.
+## Verify by lint and test
+- **Run formatter + linter + type-check + build + full tests + `-race`.** `gofmt -l .`, `go vet ./...`, `go test ./... -count=1`, `go test -race ./...`, `golangci-lint run` (if available). Nothing in prose overrides a red test.
+```bash
+go build ./... && go vet ./... && gofmt -l . && go test ./... -count=1 && go test -race ./...
+```
 
-## verify-by-lint-and-test
-- **"Done" = `gofmt`, `go vet`, lint, `go test`, `go test -race` green + a property test proving it.** 
-- **Never claim "fixed/done" in a doc, comment, commit message, or `AGENTS.md`/`AUDIT.md`.** Nothing in prose overrides a red test. If it isn't checked by lint/test, it isn't verified. Lint clean + tests prove correctness, not assertions in comments.
-- `go vet ./...`, `gofmt -l .`, `go test ./... -count=1`, `go test -race ./...`; `golangci-lint run` if available.
+## Git hygiene
+- Atomic commits, one logical change. Single-line message, **8–12 words**, what + why.

@@ -265,3 +265,37 @@ func TestPropEventOrdering(t *testing.T) {
 		return true
 	})
 }
+
+func TestPropDeadLetter(t *testing.T) {
+	s := openTestStore(t)
+	checkProp(t, "dlq.recordListGetDelete", func(workflow, step, reason, errStr string, stepIndex, attempts int) bool {
+		id, err := s.CreateRun("wf", []string{"a"})
+		if err != nil {
+			return false
+		}
+		defer s.DeleteRun(id)
+		before, _ := s.ListDeadLetters(1000)
+		if err := s.RecordDeadLetter(id, workflow, step, stepIndex, attempts, reason, errStr); err != nil {
+			return false
+		}
+		all, _ := s.ListDeadLetters(1000)
+		if len(all) != len(before)+1 {
+			return false
+		}
+		d := all[0]
+		if d.RunID != id || d.Workflow != workflow || d.Step != step || d.StepIndex != stepIndex || d.Attempts != attempts || d.Reason != reason || d.Error != errStr {
+			return false
+		}
+		got, err := s.GetDeadLetter(d.ID)
+		if err != nil || got.ID != d.ID {
+			return false
+		}
+		perRun, _ := s.ListDeadLettersForRun(id)
+		if len(perRun) != 1 {
+			return false
+		}
+		_ = s.DeleteDeadLetter(d.ID)
+		after, _ := s.ListDeadLetters(1000)
+		return len(after) == len(before)
+	})
+}

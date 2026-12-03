@@ -249,7 +249,7 @@ func (w *Worker) runSteps(ctx context.Context, log *slog.Logger, runID int64, wo
 			if stepErr == nil {
 				raw, merr := marshalOutput(out)
 				if merr != nil {
-					return w.failStep(log, runID, workflowName, runIndex, st.Name, attempts, dur, merr)
+					return w.failStep(log, runID, workflowName, runIndex, st.Name, attempts, dur, store.DLQOutput, merr)
 				}
 				if err := w.Store.CompleteStep(runID, runIndex, attempts, raw); err != nil {
 					return err
@@ -268,13 +268,19 @@ func (w *Worker) runSteps(ctx context.Context, log *slog.Logger, runID int64, wo
 			}
 			retryable := pol.IsRetryable(stepErr)
 			if !retryable || attempts >= pol.MaxAttempts || ctx.Err() != nil {
-				return w.failStep(log, runID, workflowName, runIndex, st.Name, attempts, dur, stepErr)
+				reason := store.DLQExhausted
+				if !retryable {
+					reason = store.DLQNonRetryable
+				} else if ctx.Err() != nil {
+					reason = store.DLQCanceled
+				}
+				return w.failStep(log, runID, workflowName, runIndex, st.Name, attempts, dur, reason, stepErr)
 			}
 			backoff := pol.Backoff(attempts)
 			log.Warn("step failed; retrying", "run", runID, "step", st.Name, "index", runIndex, "attempt", attempts, "max_attempts", pol.MaxAttempts, "backoff_ms", backoff.Milliseconds(), "error", stepErr)
 			w.emit(Event{Kind: EventStepRetry, RunID: runID, Workflow: workflowName, Step: st.Name, StepIndex: runIndex, Attempt: attempts, MaxAttempts: pol.MaxAttempts, Duration: dur, Err: stepErr, Backoff: backoff})
 			if sleepErr := pol.Sleep(ctx, backoff); sleepErr != nil {
-				return w.failStep(log, runID, workflowName, runIndex, st.Name, attempts, dur, fmt.Errorf("backoff canceled: %w", sleepErr))
+				return w.failStep(log, runID, workflowName, runIndex, st.Name, attempts, dur, store.DLQBackoff, fmt.Errorf("backoff canceled: %w", sleepErr))
 			}
 		}
 	}
@@ -297,7 +303,7 @@ func (w *Worker) invokeStep(ctx context.Context, st Step, in StepInput) (out Ste
 	return nil, nil
 }
 
-func (w *Worker) failStep(log *slog.Logger, runID int64, workflowName string, stepIndex int, stepName string, attempts int, dur time.Duration, stepErr error) error {
+func (w *Worker) failStep(log *slog.Logger, runID int64, workflowName string, stepIndex int, stepName string, attempts int, dur time.Duration, reason string, stepErr error) error {
 	if err := w.Store.SetStepProgress(runID, stepIndex, store.StepStatusFailed, attempts, stepErr.Error()); err != nil {
 		return err
 	}
@@ -305,6 +311,7 @@ func (w *Worker) failStep(log *slog.Logger, runID int64, workflowName string, st
 		return err
 	}
 	_ = w.Store.SetRunError(runID, fmt.Sprintf("step %d %q: %s", stepIndex, stepName, stepErr.Error()))
+	_ = w.Store.RecordDeadLetter(runID, workflowName, stepName, stepIndex, attempts, reason, stepErr.Error())
 	log.Error("step failed; run failed", "run", runID, "step", stepName, "index", stepIndex, "attempts", attempts, "duration_ms", dur.Milliseconds(), "error", stepErr)
 	w.emit(Event{Kind: EventStepFailed, RunID: runID, Workflow: workflowName, Step: stepName, StepIndex: stepIndex, Attempt: attempts, Duration: dur, Err: stepErr})
 	w.emit(Event{Kind: EventRunFailed, RunID: runID, Workflow: workflowName, Err: stepErr})

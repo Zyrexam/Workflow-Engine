@@ -165,3 +165,28 @@ func parseOutput(raw string) StepOutput {
 	}
 	return v
 }
+
+func (w *Worker) RecoverFailed(ctx context.Context, limit int) (map[int64]error, error) {
+	if err := w.validate(); err != nil {
+		return nil, err
+	}
+	letters, err := w.Store.ListDeadLetters(limit)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[int64]bool{}
+	errs := map[int64]error{}
+	for _, d := range letters {
+		if seen[d.RunID] {
+			continue
+		}
+		seen[d.RunID] = true
+		if _, err := w.Resume(ctx, d.RunID); err != nil && !errors.Is(err, ErrRunCompleted) {
+			if ctx.Err() != nil {
+				return errs, ctx.Err()
+			}
+			errs[d.RunID] = err
+		}
+	}
+	return errs, nil
+}

@@ -131,6 +131,11 @@ CREATE TABLE IF NOT EXISTS events (
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
+CREATE TABLE IF NOT EXISTS dlq (
+	id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL, workflow TEXT, step TEXT,
+	step_index INTEGER, attempts INTEGER, reason TEXT, error TEXT, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_dlq_run ON dlq(run_id);
 `); err != nil {
 		return fmt.Errorf("init schema: %w", err)
 	}
