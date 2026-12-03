@@ -238,8 +238,8 @@ func TestResumeBackoffCancelMarksCorrectStep(t *testing.T) {
 	if run.Steps[0].Status != store.StepStatusCompleted {
 		t.Fatalf("wrong step marked failed: %+v", run.Steps[0])
 	}
-	if run.Steps[1].Status != store.StepStatusFailed || run.Steps[1].LastError == "" {
-		t.Fatalf("target step not marked failed with error: %+v", run.Steps[1])
+	if run.Steps[1].Status != store.StepStatusCancelled || run.Steps[1].LastError == "" {
+		t.Fatalf("target step not marked cancelled with error: %+v", run.Steps[1])
 	}
 }
 

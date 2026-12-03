@@ -311,10 +311,14 @@ func (w *Worker) invokeStep(ctx context.Context, st Step, in StepInput) (out Ste
 }
 
 func (w *Worker) failStep(ctx context.Context, log *slog.Logger, runID int64, workflowName string, stepIndex int, stepName string, attempts int, dur time.Duration, reason string, stepErr error, steps []Step) error {
+	stepSt := terminalStepStatus(ctx, stepErr)
 	if err := w.Store.SetStepProgress(runID, stepIndex, store.StepStatusFailed, attempts, stepErr.Error()); err != nil {
 		return err
 	}
-	if err := w.Store.SetRunStatus(runID, store.RunStatusFailed); err != nil {
+	if err := w.Store.SetStepStatus(runID, stepIndex, stepSt); err != nil {
+		return err
+	}
+	if err := w.Store.SetRunStatus(runID, terminalRunStatus(stepSt)); err != nil {
 		return err
 	}
 	_ = w.Store.SetRunError(runID, fmt.Sprintf("step %d %q: %s", stepIndex, stepName, stepErr.Error()))
@@ -430,4 +434,25 @@ func (w *Worker) compensate(ctx context.Context, runID int64, workflowName strin
 	}
 	_ = w.Store.SetRunStatus(runID, store.RunStatusFailed)
 	return errors.Join(errs...)
+}
+
+func terminalStepStatus(ctx context.Context, err error) store.StepStatus {
+	if errors.Is(err, context.Canceled) || (ctx != nil && ctx.Err() == context.Canceled) {
+		return store.StepStatusCancelled
+	}
+	if errors.Is(err, context.DeadlineExceeded) || (ctx != nil && ctx.Err() == context.DeadlineExceeded) {
+		return store.StepStatusTimedOut
+	}
+	return store.StepStatusFailed
+}
+
+func terminalRunStatus(step store.StepStatus) store.RunStatus {
+	switch step {
+	case store.StepStatusCancelled:
+		return store.RunStatusCancelled
+	case store.StepStatusTimedOut:
+		return store.RunStatusTimedOut
+	default:
+		return store.RunStatusFailed
+	}
 }

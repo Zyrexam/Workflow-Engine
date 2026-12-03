@@ -220,7 +220,7 @@ func TestBackoffRespectsContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if run.Status != store.RunStatusFailed || run.Steps[0].Status != store.StepStatusFailed {
+	if run.Status != store.RunStatusCancelled || run.Steps[0].Status != store.StepStatusCancelled {
 		t.Fatalf("canceled run state not persisted: %+v", run)
 	}
 	if got := run.Steps[0].LastError; got == "" {

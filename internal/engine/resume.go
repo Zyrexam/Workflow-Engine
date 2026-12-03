@@ -24,7 +24,7 @@ func (w *Worker) Resume(ctx context.Context, runID int64) (int64, error) {
 		return runID, ErrRunCompleted
 	}
 	switch run.Status {
-	case store.RunStatusPending, store.RunStatusRunning, store.RunStatusFailed:
+	case store.RunStatusPending, store.RunStatusRunning, store.RunStatusFailed, store.RunStatusCancelled, store.RunStatusTimedOut:
 	default:
 		return runID, fmt.Errorf("%w: run %d status %q", ErrRunNotResumable, runID, run.Status)
 	}
@@ -123,7 +123,7 @@ func (w *Worker) ResumeAllIncomplete(ctx context.Context, limit int) (map[int64]
 	const page = 200
 	var ids []int64
 	seen := map[int64]bool{}
-	for _, status := range []store.RunStatus{store.RunStatusPending, store.RunStatusRunning, store.RunStatusFailed} {
+	for _, status := range []store.RunStatus{store.RunStatusPending, store.RunStatusRunning, store.RunStatusFailed, store.RunStatusCancelled, store.RunStatusTimedOut} {
 		off := 0
 		for {
 			runs, err := w.Store.ListRuns(string(status), page, off)

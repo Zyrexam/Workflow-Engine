@@ -440,7 +440,7 @@ func TestResumeRemainingDeadline(t *testing.T) {
 		t.Fatal("expected deadline failure")
 	}
 	r, _ := s.GetRun(id)
-	if r.Status != store.RunStatusFailed {
+	if r.Status != store.RunStatusTimedOut {
 		t.Fatalf("status=%s", r.Status)
 	}
 }
@@ -510,5 +510,28 @@ func TestSagaCompensationFailure(t *testing.T) {
 	_, err := (&Worker{Store: s, Reg: reg, Retry: &RetryPolicy{MaxAttempts: 1, Sleep: noopSleep}}).Execute(context.Background(), "wf")
 	if err == nil || !errors.Is(err, ErrCompensation) {
 		t.Fatalf("want ErrCompensation got %v", err)
+	}
+}
+
+func TestCancelledVsTimedOutVsFailed(t *testing.T) {
+	mk := func(fn StepFunc) (string, string) {
+		s := openStore(t)
+		reg := NewRegistry()
+		reg.Register(Workflow{Name: "wf", Steps: []Step{{Name: "a", Fn: fn}}})
+		id, _ := (&Worker{Store: s, Reg: reg, Retry: &RetryPolicy{MaxAttempts: 1, Sleep: noopSleep}}).Execute(context.Background(), "wf")
+		r, _ := s.GetRun(id)
+		return string(r.Status), string(r.Steps[0].Status)
+	}
+	rs, ss := mk(func(ctx context.Context) error { return errors.New("x") })
+	if rs != "failed" || ss != "failed" {
+		t.Fatalf("failed: %s %s", rs, ss)
+	}
+	rs, ss = mk(func(ctx context.Context) error { return context.Canceled })
+	if rs != "cancelled" || ss != "cancelled" {
+		t.Fatalf("cancelled: %s %s", rs, ss)
+	}
+	rs, ss = mk(func(ctx context.Context) error { return context.DeadlineExceeded })
+	if rs != "timed_out" || ss != "timed_out" {
+		t.Fatalf("timed_out: %s %s", rs, ss)
 	}
 }

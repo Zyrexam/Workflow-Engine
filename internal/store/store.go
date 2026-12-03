@@ -27,6 +27,9 @@ const (
 	RunStatusCompleted   RunStatus = "completed"
 	RunStatusFailed      RunStatus = "failed"
 	RunStatusCompensated RunStatus = "compensated"
+	RunStatusCancelled   RunStatus = "cancelled"
+	RunStatusTimedOut    RunStatus = "timed_out"
+	RunStatusWaiting     RunStatus = "waiting"
 )
 
 type StepStatus string
@@ -37,6 +40,10 @@ const (
 	StepStatusCompleted   StepStatus = "completed"
 	StepStatusFailed      StepStatus = "failed"
 	StepStatusCompensated StepStatus = "compensated"
+	StepStatusCancelled   StepStatus = "cancelled"
+	StepStatusTimedOut    StepStatus = "timed_out"
+	StepStatusSkipped     StepStatus = "skipped"
+	StepStatusWaiting     StepStatus = "waiting"
 )
 
 type Run struct {
@@ -348,7 +355,7 @@ func (s *Store) ClaimRunForResume(runID int64, args ...string) (bool, error) {
 		return false, fmt.Errorf("claim run: read: %w", err)
 	}
 	switch RunStatus(status) {
-	case RunStatusPending, RunStatusRunning, RunStatusFailed:
+	case RunStatusPending, RunStatusRunning, RunStatusFailed, RunStatusCancelled, RunStatusTimedOut:
 	default:
 		return false, nil // not resumable (e.g. completed)
 	}
@@ -434,7 +441,7 @@ func processAlive(pid int) bool {
 }
 
 func (s *Store) SetRunStatus(runID int64, status RunStatus) error {
-	terminal := status == RunStatusCompleted || status == RunStatusFailed || status == RunStatusCompensated
+	terminal := status == RunStatusCompleted || status == RunStatusFailed || status == RunStatusCompensated || status == RunStatusCancelled || status == RunStatusTimedOut
 	res, err := s.db.Exec(`
 UPDATE runs SET
 	status = ?,
@@ -483,12 +490,12 @@ UPDATE steps SET
 	attempts = MAX(attempts, ?),
 	last_error = ?,
 	started_at = CASE WHEN ? = ? THEN COALESCE(started_at, CURRENT_TIMESTAMP) ELSE started_at END,
-	finished_at = CASE WHEN ? IN (?, ?) THEN CURRENT_TIMESTAMP WHEN ? IN (?, ?) THEN NULL ELSE finished_at END
+	finished_at = CASE WHEN ? IN (?, ?, ?, ?, ?, ?) THEN CURRENT_TIMESTAMP WHEN ? IN (?, ?, ?) THEN NULL ELSE finished_at END
 WHERE run_id = ? AND idx = ?`,
 		status, attempts, lastError,
 		string(status), string(StepStatusRunning),
-		string(status), string(StepStatusCompleted), string(StepStatusFailed),
-		string(status), string(StepStatusPending), string(StepStatusRunning),
+		string(status), string(StepStatusCompleted), string(StepStatusFailed), string(StepStatusCancelled), string(StepStatusTimedOut), string(StepStatusCompensated), string(StepStatusSkipped),
+		string(status), string(StepStatusPending), string(StepStatusRunning), string(StepStatusWaiting),
 		runID, stepIndex)
 	if err != nil {
 		return fmt.Errorf("set step progress: %w", err)

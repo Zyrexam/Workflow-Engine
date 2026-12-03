@@ -141,7 +141,7 @@ flags (must precede the subcommand):
   -log-level L   debug|info|warn|error (default info)
   -quiet         suppress logs
 
-statuses: pending, running, completed, failed, compensated
+statuses: pending, running, completed, failed, compensated, cancelled, timed_out, waiting, skipped
 exit codes: 0 success, 1 runtime failure, 2 bad invocation`)
 }
 
@@ -395,7 +395,7 @@ func workflowsCmd(out output, configPath string) error {
 
 func validStatus(s string) bool {
 	switch s {
-	case "pending", "running", "completed", "failed", "compensated":
+	case "pending", "running", "completed", "failed", "compensated", "cancelled", "timed_out", "waiting", "skipped":
 		return true
 	}
 	return false

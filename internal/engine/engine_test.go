@@ -128,7 +128,7 @@ func TestExecuteRunTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if run.Status != store.RunStatusFailed {
-		t.Fatalf("expected failed run, got %s", run.Status)
+	if run.Status != store.RunStatusTimedOut {
+		t.Fatalf("expected timed_out run, got %s", run.Status)
 	}
 }
