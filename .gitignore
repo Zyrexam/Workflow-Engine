@@ -3,11 +3,10 @@ db/*.db
 db/*.db-journal
 SPEC.md
 go-guide.md
-decisions.md
-docs/
-.scratch/
 AGENTS.md
-critiques.md
 debug_*
 *.db
 *.db-journal
+AUDIT.md
+singlefile/AUDIT.md
+singlefile/

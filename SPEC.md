@@ -24,3 +24,20 @@ Go, SQLite (modernc, pure Go), slog.
 
 ## Success criteria
 Kill process mid-workflow; restart resumes from last completed step.
+## Status (implemented)
+
+All MVP items + success criteria are met; `go test ./...` and `go test -race ./...` green, including an end-to-end kill-mid-workflow + resume test.
+
+Additional implemented:
+- Step outputs (`StepFnWithOutput`, `StepInput`, `StepOutput`), persisted + restored on resume.
+- Per-step `MaxAttempts`; permanent error classification (`Permanent`, `RetryableError`); `context.Canceled` non-retryable; cap 10.
+- Typed sentinel errors; `errors.Is/As`.
+- Run/step `started_at`/`finished_at`, run `last_error`, `output`.
+- Lease: `lease_token`/`lease_owner`/`lease_expires_at`, heartbeat; `AcquireLease`/`RenewLease`/`ReleaseLease`.
+- `ClaimRunForResume`: atomic, killed-process + expired + live-owner-aware reclaim; `claim_version`.
+- `ResumeAllIncomplete` (`recover` CLI); `DeleteRun`.
+- `Worker.OnEvent`; structured slog.
+- CLI: `recover`, `delete`, `workflows`, `version`, `-json`, `-quiet`, `-log-level`, graceful shutdown.
+- JSON config: `max_attempts`, validation, `DisallowUnknownFields`.
+- Persistence: WAL, `busy_timeout`, `foreign_keys`, `synchronous=NORMAL`, forward migration, indexes; `Ping`.
+- Crash-recovery correctness fixes: stale-lease reclaim on resume; no `defer cancel()` accumulation; `RunTimeout` applied once; workflow-shape + step-name verification; no `%w(nil)`.

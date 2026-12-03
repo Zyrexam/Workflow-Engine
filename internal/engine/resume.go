@@ -2,27 +2,25 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
 	"github.com/Zyrexam/Workflow-Engine/internal/store"
 )
 
-// ErrRunCompleted is returned by Resume when the run is already completed
-// (a no-op was performed).
-var ErrRunCompleted = errors.New("run already completed")
-
 // Resume continues a run from persisted state only: every step recorded
-// completed is skipped; pending/running/failed steps are re-run with the
-// retry policy. A completed run is a no-op reported through ErrRunCompleted.
+// completed is skipped (its persisted output is restored for later steps);
+// pending/running/failed steps are re-run with the retry policy. A completed
+// run is a no-op reported through ErrRunCompleted.
+//
+// Crash recovery: an interrupted run (e.g. killed process) leaves a stale
+// lease; explicit resume reclaims it. The currently-registered workflow must
+// match the persisted run shape AND step names. The overall deadline applies
+// once. Attempts are cumulative across resumes.
 func (w *Worker) Resume(ctx context.Context, runID int64) (int64, error) {
 	if err := w.validate(); err != nil {
 		return 0, err
-	}
-	if w.RunTimeout > 0 {
-		c, cancel := context.WithTimeout(ctx, w.RunTimeout)
-		defer cancel()
-		ctx = c
 	}
 	log := w.log()
 
@@ -33,47 +31,51 @@ func (w *Worker) Resume(ctx context.Context, runID int64) (int64, error) {
 	if run.Status == store.RunStatusCompleted {
 		return runID, ErrRunCompleted
 	}
-	if run.Status != store.RunStatusPending && run.Status != store.RunStatusRunning && run.Status != store.RunStatusFailed {
-		return runID, fmt.Errorf("run %d status %q not resumable", runID, run.Status)
+	switch run.Status {
+	case store.RunStatusPending, store.RunStatusRunning, store.RunStatusFailed:
+	default:
+		return runID, fmt.Errorf("%w: run %d status %q", ErrRunNotResumable, runID, run.Status)
 	}
 
 	wf, ok := w.Reg.Get(run.Workflow)
 	if !ok {
-		return runID, fmt.Errorf("workflow %q of run %d is no longer registered (registered: %v)",
-			run.Workflow, runID, w.Reg.List())
-	}
-	runTimeout := w.RunTimeout
-	if wf.Timeout > 0 && (runTimeout == 0 || wf.Timeout < runTimeout) {
-		runTimeout = wf.Timeout
-	}
-	if runTimeout > 0 && runTimeout != w.RunTimeout {
-		// apply additional workflow-level deadline on top of any worker deadline
-		c, cancel := context.WithTimeout(ctx, runTimeout)
-		defer cancel()
-		ctx = c
+		return runID, fmt.Errorf("%w: workflow %q of run %d is no longer registered (registered: %v)",
+			ErrWorkflowNotFound, run.Workflow, runID, w.Reg.List())
 	}
 	if len(wf.Steps) != len(run.Steps) {
-		return runID, fmt.Errorf("workflow %q changed shape: %d steps registered, %d recorded for run %d",
-			run.Workflow, len(wf.Steps), len(run.Steps), runID)
+		return runID, fmt.Errorf("%w: workflow %q has %d steps registered, %d recorded for run %d",
+			ErrWorkflowChanged, run.Workflow, len(wf.Steps), len(run.Steps), runID)
+	}
+	for i := range wf.Steps {
+		if wf.Steps[i].Name != run.Steps[i].Name {
+			return runID, fmt.Errorf("%w: workflow %q step %d is %q registered, %q recorded for run %d",
+				ErrWorkflowChanged, run.Workflow, i, wf.Steps[i].Name, run.Steps[i].Name, runID)
+		}
 	}
 
+	ctx, cancelRun := withRunTimeout(ctx, w.RunTimeout, wf.Timeout)
+	defer cancelRun()
+
 	log.Info("resume started", "run", runID, "workflow", run.Workflow, "run_status", run.Status)
-	claimed, err := w.Store.ClaimRunForResume(runID)
+	token := fmt.Sprintf("resume-%d-%s", runID, w.owner())
+	claimed, err := w.Store.ClaimRunForResume(runID, token)
 	if err != nil {
 		return runID, err
 	}
 	if !claimed {
-		// Lost the race (or state changed); re-evaluate from the store.
-		fresh, err := w.Store.GetRun(runID)
-		if err != nil {
-			return runID, err
+		fresh, gerr := w.Store.GetRun(runID)
+		if gerr != nil {
+			return runID, gerr
 		}
 		if fresh.Status == store.RunStatusCompleted {
 			return runID, ErrRunCompleted
 		}
-		return runID, fmt.Errorf("run %d not resumable (status %q)", runID, fresh.Status)
+		return runID, fmt.Errorf("%w: run %d not claimed (status %q)", ErrRunNotResumable, runID, fresh.Status)
 	}
+	defer w.Store.ReleaseLease(runID, token)
+	w.emit(Event{Kind: EventRunResumed, RunID: runID, Workflow: run.Workflow})
 
+	// first non-completed step; completed is always a prefix in a sequential engine
 	start := len(run.Steps)
 	for i, st := range run.Steps {
 		if st.Status != store.StepStatusCompleted {
@@ -81,11 +83,19 @@ func (w *Worker) Resume(ctx context.Context, runID int64) (int64, error) {
 			break
 		}
 	}
+
+	// restore outputs of completed prefix for downstream steps
+	outputs := make([]StepOutput, 0, len(run.Steps))
+	for i := 0; i < start; i++ {
+		outputs = append(outputs, parseOutput(run.Steps[i].Output))
+	}
+
 	if start == len(run.Steps) {
 		if err := w.Store.SetRunStatus(runID, store.RunStatusCompleted); err != nil {
 			return runID, err
 		}
 		log.Info("run completed", "run", runID, "workflow", run.Workflow)
+		w.emit(Event{Kind: EventRunCompleted, RunID: runID, Workflow: run.Workflow})
 		return runID, nil
 	}
 
@@ -99,12 +109,75 @@ func (w *Worker) Resume(ctx context.Context, runID int64) (int64, error) {
 		}
 	}
 
-	if err := w.runSteps(ctx, log, runID, wf.Steps[start:], attemptsBase[start:], start); err != nil {
+	if err := w.runSteps(ctx, log, runID, run.Workflow, wf.Steps[start:], attemptsBase[start:], start, outputs); err != nil {
 		return runID, err
 	}
 	if err := w.Store.SetRunStatus(runID, store.RunStatusCompleted); err != nil {
 		return runID, err
 	}
 	log.Info("run completed", "run", runID, "workflow", run.Workflow)
+	w.emit(Event{Kind: EventRunCompleted, RunID: runID, Workflow: run.Workflow})
 	return runID, nil
+}
+
+// ResumeAllIncomplete resumes every non-completed run (pending/running/
+// failed), e.g. on process restart. Runs that cannot be claimed or whose
+// workflow is no longer registered are collected as errors; resumable runs
+// are still processed. Returns per-run errors keyed by run id.
+func (w *Worker) ResumeAllIncomplete(ctx context.Context, limit int) (map[int64]error, error) {
+	if err := w.validate(); err != nil {
+		return nil, err
+	}
+	const page = 200
+	var ids []int64
+	seen := map[int64]bool{}
+	for _, status := range []store.RunStatus{store.RunStatusPending, store.RunStatusRunning, store.RunStatusFailed} {
+		off := 0
+		for {
+			runs, err := w.Store.ListRuns(string(status), page, off)
+			if err != nil {
+				return nil, err
+			}
+			if len(runs) == 0 {
+				break
+			}
+			for _, r := range runs {
+				if !seen[r.ID] {
+					seen[r.ID] = true
+					ids = append(ids, r.ID)
+				}
+			}
+			if len(runs) < page {
+				break
+			}
+			off += len(runs)
+		}
+	}
+	if limit > 0 && len(ids) > limit {
+		ids = ids[:limit]
+	}
+	errs := map[int64]error{}
+	for _, id := range ids {
+		if _, err := w.Resume(ctx, id); err != nil {
+			if ctx.Err() != nil {
+				return errs, ctx.Err()
+			}
+			// already-completed / not-claimable is not a hard failure
+			if !errors.Is(err, ErrRunCompleted) {
+				errs[id] = err
+			}
+		}
+	}
+	return errs, nil
+}
+
+func parseOutput(raw string) StepOutput {
+	if raw == "" {
+		return nil
+	}
+	var v StepOutput
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		return nil
+	}
+	return v
 }

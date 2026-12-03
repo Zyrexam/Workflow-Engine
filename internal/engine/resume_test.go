@@ -225,7 +225,7 @@ func TestResumeBackoffCancelMarksCorrectStep(t *testing.T) {
 
 	pol := &RetryPolicy{
 		MaxAttempts: 2,
-		Backoff: func(attempt int) time.Duration { return 10 * time.Second },
+		Backoff:     func(attempt int) time.Duration { return 10 * time.Second },
 		Sleep: func(ctx context.Context, d time.Duration) error {
 			cancel()
 			return SleepWithContext(ctx, d)

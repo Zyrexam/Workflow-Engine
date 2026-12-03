@@ -1,13 +1,17 @@
+// Command workflow is a CLI over the durable workflow engine.
 package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -15,196 +19,334 @@ import (
 	"github.com/Zyrexam/Workflow-Engine/internal/store"
 )
 
-func main() {
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
+// Version is the CLI version.
+const Version = "0.2.0"
 
+func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(argv []string) int {
 	fs := flag.NewFlagSet("workflow", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	dbPath := fs.String("db", "db/state.db", "path to the SQLite state database")
 	configPath := fs.String("config", "", "path to a JSON workflow config file")
 	timeout := fs.Duration("timeout", 0, "overall run deadline (e.g. 30s); 0 = none")
+	jsonOut := fs.Bool("json", false, "machine-readable JSON output")
+	logLevel := fs.String("log-level", "info", "log level: debug|info|warn|error")
+	quiet := fs.Bool("quiet", false, "suppress logs (stderr)")
 
-	if err := fs.Parse(os.Args[1:]); err != nil {
-		os.Exit(2)
+	if err := fs.Parse(argv); err != nil {
+		return 2
 	}
+	setupLogging(*logLevel, *quiet)
+
 	args := fs.Args()
 	if len(args) < 1 {
 		usage()
+		return 2
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 	go func() {
-		<-sigCh
-		cancel()
+		select {
+		case <-sigCh:
+			cancel()
+		case <-ctx.Done():
+		}
 	}()
 
 	cmd, rest := args[0], args[1:]
+	out := output{json: *jsonOut}
 	var err error
+
 	switch cmd {
 	case "run":
-		err = requireArgs(rest, 1, func(arg string) error {
-			return run(ctx, *dbPath, *configPath, *timeout, arg)
+		err = requireArg(rest, 1, func(arg string) error {
+			return runCmd(ctx, out, *dbPath, *configPath, *timeout, arg)
 		})
+	case "resume":
+		err = requireArg(rest, 1, func(arg string) error {
+			return resumeCmd(ctx, out, *dbPath, *configPath, *timeout, arg)
+		})
+	case "recover", "resume-all":
+		err = recoverCmd(ctx, out, *dbPath, *configPath, *timeout, rest)
 	case "status":
-		err = requireArgs(rest, 1, func(arg string) error {
-			return status(*dbPath, arg)
+		err = requireArg(rest, 1, func(arg string) error {
+			return statusCmd(out, *dbPath, arg)
 		})
 	case "list":
-		lfs := flag.NewFlagSet("list", flag.ContinueOnError)
-		lfs.SetOutput(os.Stderr)
-		lStatus := lfs.String("status", "", "filter by run status")
-		lLimit := lfs.Int("limit", 50, "max runs")
-		lOffset := lfs.Int("offset", 0, "offset")
-		if perr := lfs.Parse(rest); perr != nil {
-			os.Exit(2)
-		}
-		if lfs.NArg() != 0 {
-			usage()
-		}
-		err = list(*dbPath, *lStatus, *lLimit, *lOffset)
-	case "resume":
-		err = requireArgs(rest, 1, func(arg string) error {
-			return resume(ctx, *dbPath, *configPath, *timeout, arg)
+		err = listCmd(out, *dbPath, rest)
+	case "delete", "rm":
+		err = requireArg(rest, 1, func(arg string) error {
+			return deleteCmd(out, *dbPath, arg)
 		})
+	case "workflows":
+		err = workflowsCmd(out, *configPath)
+	case "version":
+		out.line("workflow version " + Version)
+		return 0
 	default:
 		usage()
+		return 2
 	}
+
 	if err != nil {
-		if errors.Is(err, errUsage) || errors.Is(err, engine.ErrBadRunID) {
-			usage()
-		}
-		slog.Error(err.Error())
-		os.Exit(1)
+		return exitErr(err, out)
 	}
+	return 0
+}
+
+func exitErr(err error, out output) int {
+	if errors.Is(err, errUsage) || errors.Is(err, engine.ErrBadRunID) {
+		usage()
+		return 2
+	}
+	if out.json {
+		b, _ := json.Marshal(map[string]any{"error": err.Error()})
+		fmt.Fprintln(os.Stderr, string(b))
+	} else {
+		slog.Error(err.Error())
+	}
+	// not-found on read-only queries is still a runtime error (exit 1)
+	return 1
 }
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
-  workflow [-db path] [-config file] run <workflow-name>
-  workflow [-db path] [-config file] resume <run-id>
-  workflow [-db path] status <run-id>
-  workflow [-db path] list [-status S] [-limit N] [-offset N]`)
-	fmt.Fprintln(os.Stderr, "(flags must precede the subcommand)")
-	os.Exit(2)
+  workflow [flags] run <workflow-name>
+  workflow [flags] resume <run-id>
+  workflow [flags] recover [-limit N]
+  workflow [flags] status <run-id>
+  workflow [flags] list [-status S] [-limit N] [-offset N]
+  workflow [flags] delete <run-id>
+  workflow [flags] workflows
+  workflow [flags] version
+
+flags (must precede the subcommand):
+  -db path       SQLite state database (default db/state.db)
+  -config file   JSON workflow config file
+  -timeout dur   overall run deadline (e.g. 30s); 0 = none
+  -json          machine-readable JSON output
+  -log-level L   debug|info|warn|error (default info)
+  -quiet         suppress logs
+
+statuses: pending, running, completed, failed
+exit codes: 0 success, 1 runtime failure, 2 bad invocation`)
+}
+
+func setupLogging(level string, quiet bool) {
+	lvl := slog.LevelInfo
+	switch strings.ToLower(level) {
+	case "debug":
+		lvl = slog.LevelDebug
+	case "warn", "warning":
+		lvl = slog.LevelWarn
+	case "error":
+		lvl = slog.LevelError
+	}
+	var out io.Writer = os.Stderr
+	if quiet {
+		out = io.Discard
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: lvl})))
 }
 
 var errUsage = errors.New("usage error")
 
-func requireArgs(args []string, n int, fn func(arg string) error) error {
+func requireArg(args []string, n int, fn func(arg string) error) error {
 	if len(args) != n {
 		return errUsage
 	}
-	for _, arg := range args {
-		if err := fn(arg); err != nil {
-			return err
-		}
-	}
-	return nil
+	return fn(args[0])
 }
 
-func run(ctx context.Context, dbPath, configPath string, timeout time.Duration, workflowName string) error {
+type output struct{ json bool }
+
+func (o output) line(s string) { fmt.Println(s) }
+
+func (o output) emit(v any, text string) {
+	if o.json {
+		b, err := json.Marshal(v)
+		if err != nil {
+			slog.Error("json output", "error", err)
+			return
+		}
+		fmt.Println(string(b))
+		return
+	}
+	fmt.Print(text)
+}
+
+func openStore(dbPath string) (*store.Store, error) { return store.Open(dbPath) }
+
+func buildRegistry(configPath string) (*engine.Registry, error) {
 	reg := engine.NewRegistry()
 	if err := registerWorkflows(reg); err != nil {
-		return err
+		return nil, err
 	}
 	if configPath != "" {
 		wfs, err := engine.LoadWorkflows(configPath, defaultHandlers())
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for _, wf := range wfs {
 			if err := reg.Register(wf); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
+	return reg, nil
+}
 
-	st, err := store.Open(dbPath)
+func runCmd(ctx context.Context, out output, dbPath, configPath string, timeout time.Duration, workflowName string) error {
+	reg, err := buildRegistry(configPath)
+	if err != nil {
+		return err
+	}
+	st, err := openStore(dbPath)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
 
 	w := &engine.Worker{Store: st, Reg: reg, RunTimeout: timeout}
-	runID, err := w.Execute(ctx, workflowName)
-	if err != nil {
-		return err
+	runID, execErr := w.Execute(ctx, workflowName)
+	// print persisted state even on failure, if we have a run id
+	if runID != 0 {
+		if r, gerr := st.GetRun(runID); gerr == nil {
+			out.emit(r, formatRun(r))
+		}
 	}
-	r, err := st.GetRun(runID)
-	if err != nil {
-		return err
-	}
-	printRun(r)
-	return nil
+	return execErr
 }
 
-func resume(ctx context.Context, dbPath, configPath string, timeout time.Duration, runIDArg string) error {
+func resumeCmd(ctx context.Context, out output, dbPath, configPath string, timeout time.Duration, runIDArg string) error {
 	runID, err := engine.ParseRunID(runIDArg)
 	if err != nil {
 		return err
 	}
-	reg := engine.NewRegistry()
-	if err := registerWorkflows(reg); err != nil {
+	reg, err := buildRegistry(configPath)
+	if err != nil {
 		return err
 	}
-	if configPath != "" {
-		wfs, err := engine.LoadWorkflows(configPath, defaultHandlers())
-		if err != nil {
-			return err
-		}
-		for _, wf := range wfs {
-			if err := reg.Register(wf); err != nil {
-				return err
-			}
-		}
-	}
-	st, err := store.Open(dbPath)
+	st, err := openStore(dbPath)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
 
 	w := &engine.Worker{Store: st, Reg: reg, RunTimeout: timeout}
-	runID, err = w.Resume(ctx, runID)
-	if errors.Is(err, engine.ErrRunCompleted) {
-		fmt.Printf("Run %d already completed; nothing to resume\n", runID)
-		r, err := st.GetRun(runID)
-		if err != nil {
-			return err
+	_, resumeErr := w.Resume(ctx, runID)
+	if resumeErr != nil && !errors.Is(resumeErr, engine.ErrRunCompleted) {
+		if r, gerr := st.GetRun(runID); gerr == nil {
+			out.emit(r, formatRun(r))
 		}
-		printRun(r)
-		return nil
+		return resumeErr
 	}
-	if err != nil {
-		return err
+	if errors.Is(resumeErr, engine.ErrRunCompleted) {
+		if !out.json {
+			fmt.Printf("Run %d already completed; nothing to resume\n", runID)
+		}
 	}
 	r, err := st.GetRun(runID)
 	if err != nil {
 		return err
 	}
-	printRun(r)
+	out.emit(r, formatRun(r))
 	return nil
 }
 
-func list(dbPath, statusFilter string, limit, offset int) error {
-	if statusFilter != "" {
-		switch statusFilter {
-		case "pending", "running", "completed", "failed":
-		default:
-			return fmt.Errorf("unknown status %q (want pending/running/completed/failed)", statusFilter)
-		}
+func recoverCmd(ctx context.Context, out output, dbPath, configPath string, timeout time.Duration, rest []string) error {
+	lfs := flag.NewFlagSet("recover", flag.ContinueOnError)
+	lfs.SetOutput(os.Stderr)
+	lLimit := lfs.Int("limit", 0, "max runs to resume (0 = all)")
+	if err := lfs.Parse(rest); err != nil {
+		return errUsage
 	}
-	st, err := store.Open(dbPath)
+	reg, err := buildRegistry(configPath)
+	if err != nil {
+		return err
+	}
+	st, err := openStore(dbPath)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-	runs, err := st.ListRuns(statusFilter, limit, offset)
+	w := &engine.Worker{Store: st, Reg: reg, RunTimeout: timeout}
+	errs, err := w.ResumeAllIncomplete(ctx, *lLimit)
 	if err != nil {
 		return err
+	}
+	if out.json {
+		b, _ := json.Marshal(map[string]any{"errors": errs})
+		fmt.Println(string(b))
+	} else {
+		fmt.Printf("recovered; %d error(s)\n", len(errs))
+		for id, e := range errs {
+			fmt.Printf("  run %d: %v\n", id, e)
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%d run(s) failed to resume", len(errs))
+	}
+	return nil
+}
+
+func statusCmd(out output, dbPath, runIDArg string) error {
+	runID, err := engine.ParseRunID(runIDArg)
+	if err != nil {
+		return err
+	}
+	st, err := openStore(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	r, err := st.GetRun(runID)
+	if err != nil {
+		return err
+	}
+	out.emit(r, formatRun(r))
+	return nil
+}
+
+func listCmd(out output, dbPath string, rest []string) error {
+	lfs := flag.NewFlagSet("list", flag.ContinueOnError)
+	lfs.SetOutput(os.Stderr)
+	lStatus := lfs.String("status", "", "filter by run status")
+	lLimit := lfs.Int("limit", 50, "max runs")
+	lOffset := lfs.Int("offset", 0, "offset")
+	if err := lfs.Parse(rest); err != nil {
+		return errUsage
+	}
+	if lfs.NArg() != 0 {
+		return errUsage
+	}
+	if *lStatus != "" && !validStatus(*lStatus) {
+		return fmt.Errorf("unknown status %q (want pending/running/completed/failed)", *lStatus)
+	}
+	st, err := openStore(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	runs, err := st.ListRuns(*lStatus, *lLimit, *lOffset)
+	if err != nil {
+		return err
+	}
+	if out.json {
+		b, _ := json.Marshal(runs)
+		fmt.Println(string(b))
+		return nil
+	}
+	if len(runs) == 0 {
+		fmt.Println("no runs")
+		return nil
 	}
 	for _, r := range runs {
 		fmt.Printf("Run %d (%s): %s  [%s]\n", r.ID, r.Workflow, r.Status, r.CreatedAt)
@@ -212,35 +354,72 @@ func list(dbPath, statusFilter string, limit, offset int) error {
 	return nil
 }
 
-func status(dbPath, runIDArg string) error {
+func deleteCmd(out output, dbPath, runIDArg string) error {
 	runID, err := engine.ParseRunID(runIDArg)
 	if err != nil {
 		return err
 	}
-	st, err := store.Open(dbPath)
+	st, err := openStore(dbPath)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-
-	r, err := st.GetRun(runID)
-	if err != nil {
+	if err := st.DeleteRun(runID); err != nil {
 		return err
 	}
-	printRun(r)
+	out.emit(map[string]any{"deleted": runID}, fmt.Sprintf("deleted run %d\n", runID))
 	return nil
 }
 
-func printRun(r store.Run) {
-	fmt.Printf("Run %d (%s): %s\n", r.ID, r.Workflow, r.Status)
+func workflowsCmd(out output, configPath string) error {
+	reg, err := buildRegistry(configPath)
+	if err != nil {
+		return err
+	}
+	names := reg.List()
+	if out.json {
+		b, _ := json.Marshal(names)
+		fmt.Println(string(b))
+		return nil
+	}
+	for _, n := range names {
+		fmt.Println(n)
+	}
+	return nil
+}
+
+func validStatus(s string) bool {
+	switch s {
+	case "pending", "running", "completed", "failed":
+		return true
+	}
+	return false
+}
+
+func formatRun(r store.Run) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Run %d (%s): %s\n", r.ID, r.Workflow, r.Status)
+	if r.StartedAt != "" {
+		fmt.Fprintf(&b, "  started:  %s\n", r.StartedAt)
+	}
+	if r.FinishedAt != "" {
+		fmt.Fprintf(&b, "  finished: %s\n", r.FinishedAt)
+	}
+	if r.LastError != "" {
+		fmt.Fprintf(&b, "  error:    %s\n", r.LastError)
+	}
 	for _, st := range r.Steps {
-		line := fmt.Sprintf("  [%2d] %-16s %s", st.Index, st.Name, st.Status)
+		line := fmt.Sprintf("  [%2d] %-20s %s", st.Index, st.Name, st.Status)
 		if st.Attempts > 0 {
 			line += fmt.Sprintf(" (attempts=%d)", st.Attempts)
 		}
-		fmt.Println(line)
+		b.WriteString(line + "\n")
 		if st.LastError != "" {
-			fmt.Printf("       last error: %s\n", st.LastError)
+			fmt.Fprintf(&b, "       last error: %s\n", st.LastError)
+		}
+		if st.Output != "" {
+			fmt.Fprintf(&b, "       output: %s\n", st.Output)
 		}
 	}
+	return b.String()
 }

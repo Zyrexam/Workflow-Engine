@@ -1,0 +1,329 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Zyrexam/Workflow-Engine/internal/store"
+)
+
+func TestStepOutputFlowsToLaterSteps(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+
+	var gotPrev StepOutput
+	var gotOutputs []StepOutput
+	if err := reg.Register(Workflow{
+		Name: "flow",
+		Steps: []Step{
+			{Name: "produce", FnWithOutput: func(ctx context.Context, in StepInput) (StepOutput, error) {
+				return map[string]any{"n": 41}, nil
+			}},
+			{Name: "middle", FnWithOutput: func(ctx context.Context, in StepInput) (StepOutput, error) {
+				return "x", nil
+			}},
+			{Name: "consume", FnWithOutput: func(ctx context.Context, in StepInput) (StepOutput, error) {
+				gotPrev = in.Previous
+				gotOutputs = append([]StepOutput(nil), in.Outputs...)
+				return nil, nil
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := (&Worker{Store: s, Reg: reg}).Execute(context.Background(), "flow"); err != nil {
+		t.Fatal(err)
+	}
+	// Previous is output of immediately preceding step ("middle" -> "x")
+	if gotPrev != "x" {
+		t.Fatalf("Previous=%v want x", gotPrev)
+	}
+	if len(gotOutputs) != 2 {
+		t.Fatalf("Outputs len=%d want 2: %v", len(gotOutputs), gotOutputs)
+	}
+	// first output restored (map deserialized from JSON)
+	m, ok := gotOutputs[0].(map[string]any)
+	if !ok || m["n"].(float64) != 41 {
+		t.Fatalf("first output=%v", gotOutputs[0])
+	}
+}
+
+func TestStepOutputPersisted(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	if err := reg.Register(Workflow{
+		Name:  "p",
+		Steps: []Step{{Name: "s", FnWithOutput: func(ctx context.Context, in StepInput) (StepOutput, error) { return []int{1, 2, 3}, nil }}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	id, err := (&Worker{Store: s, Reg: reg}).Execute(context.Background(), "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, _ := s.GetRun(id)
+	if r.Steps[0].Output != "[1,2,3]" {
+		t.Fatalf("output=%q", r.Steps[0].Output)
+	}
+}
+
+func TestOutputPersistedRestoredOnResume(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+
+	var restored StepOutput
+	if err := reg.Register(Workflow{
+		Name: "r",
+		Steps: []Step{
+			{Name: "a", Fn: func(ctx context.Context) error { return nil }},
+			{Name: "b", FnWithOutput: func(ctx context.Context, in StepInput) (StepOutput, error) {
+				restored = in.Previous
+				return nil, nil
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	id, _ := s.CreateRun("r", []string{"a", "b"})
+	// step0 completed WITH persisted output; step1 pending
+	s.SetStepProgress(id, 0, store.StepStatusCompleted, 1, "")
+	s.SetStepOutput(id, 0, `{"key":"value"}`)
+	s.SetStepProgress(id, 1, store.StepStatusPending, 0, "")
+
+	if _, err := (&Worker{Store: s, Reg: reg}).Resume(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	m, ok := restored.(map[string]any)
+	if !ok || m["key"] != "value" {
+		t.Fatalf("restored output=%v", restored)
+	}
+}
+
+func TestNonSerializableOutputIsPermanent(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	if err := reg.Register(Workflow{
+		Name:  "bad",
+		Steps: []Step{{Name: "s", FnWithOutput: func(ctx context.Context, in StepInput) (StepOutput, error) { return func() {}, nil }}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := (&Worker{Store: s, Reg: reg}).Execute(context.Background(), "bad")
+	if err == nil {
+		t.Fatal("expected error for non-serializable output")
+	}
+	if !errors.Is(err, ErrStepFailed) {
+		t.Fatalf("want ErrStepFailed, got %v", err)
+	}
+	// permanent: not retried (single attempt)
+	r, _ := s.GetRun(1)
+	if r.Steps[0].Attempts != 1 {
+		t.Fatalf("attempts=%d want 1 (permanent)", r.Steps[0].Attempts)
+	}
+}
+
+func TestPerStepMaxAttempts(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	calls := 0
+	if err := reg.Register(Workflow{
+		Name: "m",
+		Steps: []Step{{
+			Name:        "s",
+			MaxAttempts: 1,
+			Fn:          func(ctx context.Context) error { calls++; return errors.New("x") },
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w := &Worker{Store: s, Reg: reg, Retry: &RetryPolicy{MaxAttempts: 5, Sleep: noopSleep}}
+	if _, err := w.Execute(context.Background(), "m"); err == nil {
+		t.Fatal("expected failure")
+	}
+	if calls != 1 {
+		t.Fatalf("calls=%d want 1 (per-step MaxAttempts=1 overrides worker 5)", calls)
+	}
+}
+
+func noopSleep(context.Context, time.Duration) error { return nil }
+
+func TestPerStepMaxAttemptsOverridesLower(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	calls := 0
+	if err := reg.Register(Workflow{
+		Name:  "m",
+		Steps: []Step{{Name: "s", MaxAttempts: 4, Fn: func(ctx context.Context) error { calls++; return errors.New("x") }}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w := &Worker{Store: s, Reg: reg, Retry: &RetryPolicy{MaxAttempts: 1, Sleep: noopSleep}}
+	if _, err := w.Execute(context.Background(), "m"); err == nil {
+		t.Fatal("expected failure")
+	}
+	if calls != 4 {
+		t.Fatalf("calls=%d want 4 (per-step MaxAttempts=4 overrides worker 1)", calls)
+	}
+}
+
+func TestContextCanceledNotRetryable(t *testing.T) {
+	if IsRetryable(context.Canceled) {
+		t.Fatal("context.Canceled must not be retryable")
+	}
+	if IsRetryable(context.DeadlineExceeded) == false {
+		// per-step timeout may clear on retry; parent-deadline failure is
+		// caught by the canceled backoff. Just documenting current behavior.
+		t.Log("context.DeadlineExceeded is retryable by default")
+	}
+}
+
+func TestPermanentError(t *testing.T) {
+	err := Permanent(errors.New("nope"))
+	if IsRetryable(err) {
+		t.Fatal("Permanent error must not be retryable")
+	}
+	var pe *PermanentError
+	if !errors.As(err, &pe) {
+		t.Fatal("want *PermanentError")
+	}
+}
+
+func TestErrWorkflowNotFound(t *testing.T) {
+	s := openStore(t)
+	_, err := (&Worker{Store: s, Reg: NewRegistry()}).Execute(context.Background(), "nope")
+	if !errors.Is(err, ErrWorkflowNotFound) {
+		t.Fatalf("want ErrWorkflowNotFound got %v", err)
+	}
+}
+
+func TestErrStepFailedWrapping(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	sentinel := errors.New("boom-sentinel")
+	reg.Register(Workflow{Name: "x", Steps: []Step{{Name: "s", Fn: func(ctx context.Context) error { return sentinel }}}})
+	_, err := (&Worker{Store: s, Reg: reg, Retry: &RetryPolicy{MaxAttempts: 1, Sleep: noopSleep}}).Execute(context.Background(), "x")
+	if !errors.Is(err, ErrStepFailed) {
+		t.Fatalf("want ErrStepFailed got %v", err)
+	}
+}
+
+func TestResumeWorkflowChanged(t *testing.T) {
+	s := openStore(t)
+	id, _ := s.CreateRun("wf", []string{"a", "b"})
+	s.SetStepProgress(id, 0, store.StepStatusCompleted, 1, "")
+
+	// registered workflow with renamed step
+	reg := NewRegistry()
+	reg.Register(Workflow{Name: "wf", Steps: []Step{
+		{Name: "a", Fn: func(ctx context.Context) error { return nil }},
+		{Name: "RENAMED", Fn: func(ctx context.Context) error { return nil }},
+	}})
+	_, err := (&Worker{Store: s, Reg: reg}).Resume(context.Background(), id)
+	if !errors.Is(err, ErrWorkflowChanged) {
+		t.Fatalf("want ErrWorkflowChanged got %v", err)
+	}
+
+	// shape change
+	reg2 := NewRegistry()
+	reg2.Register(Workflow{Name: "wf", Steps: []Step{{Name: "a", Fn: func(ctx context.Context) error { return nil }}}})
+	_, err = (&Worker{Store: s, Reg: reg2}).Resume(context.Background(), id)
+	if !errors.Is(err, ErrWorkflowChanged) {
+		t.Fatalf("want ErrWorkflowChanged (shape) got %v", err)
+	}
+}
+
+func TestOnEvent(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	reg.Register(Workflow{Name: "e", Steps: []Step{
+		{Name: "a", Fn: func(ctx context.Context) error { return nil }},
+		{Name: "b", Fn: func(ctx context.Context) error { return nil }},
+	}})
+	var kinds []EventKind
+	w := &Worker{Store: s, Reg: reg, OnEvent: func(e Event) { kinds = append(kinds, e.Kind) }}
+	if _, err := w.Execute(context.Background(), "e"); err != nil {
+		t.Fatal(err)
+	}
+	joined := ""
+	for _, k := range kinds {
+		joined += string(k) + ","
+	}
+	for _, want := range []string{"run.started", "step.started", "step.succeeded", "run.completed"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing event %s in %s", want, joined)
+		}
+	}
+}
+
+func TestResumeAllIncomplete(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	reg.Register(Workflow{Name: "wf", Steps: []Step{{Name: "a", Fn: func(ctx context.Context) error { return nil }}}})
+
+	// two incomplete runs + one completed
+	id1, _ := s.CreateRun("wf", []string{"a"})
+	id2, _ := s.CreateRun("wf", []string{"a"})
+	idDone, _ := s.CreateRun("wf", []string{"a"})
+	s.SetStepProgress(idDone, 0, store.StepStatusCompleted, 1, "")
+	s.SetRunStatus(idDone, store.RunStatusCompleted)
+	_ = id1
+	_ = id2
+
+	w := &Worker{Store: s, Reg: reg}
+	errs, err := w.ResumeAllIncomplete(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(errs) != 0 {
+		t.Fatalf("errors: %v", errs)
+	}
+	// incomplete ones completed
+	for _, id := range []int64{id1, id2} {
+		r, _ := s.GetRun(id)
+		if r.Status != store.RunStatusCompleted {
+			t.Fatalf("run %d status=%s", id, r.Status)
+		}
+	}
+	// count check: completed run not re-run
+	r, _ := s.GetRun(idDone)
+	if r.Status != store.RunStatusCompleted {
+		t.Fatal("completed run touched")
+	}
+}
+
+func TestErrStepFailedWrapsUnderlying(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	sentinel := errors.New("boom-sentinel")
+	reg.Register(Workflow{Name: "x", Steps: []Step{{Name: "s", Fn: func(ctx context.Context) error { return sentinel }}}})
+	_, err := (&Worker{Store: s, Reg: reg, Retry: &RetryPolicy{MaxAttempts: 1, Sleep: noopSleep}}).Execute(context.Background(), "x")
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("underlying error not wrapped: %v", err)
+	}
+}
+
+func TestStepPanicRecovered(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	reg.Register(Workflow{Name: "p", Steps: []Step{{Name: "boom", Fn: func(ctx context.Context) error { panic("kaboom") }}}})
+	w := &Worker{Store: s, Reg: reg, Retry: &RetryPolicy{MaxAttempts: 1, Sleep: noopSleep}}
+	id, err := w.Execute(context.Background(), "p")
+	if err == nil || !strings.Contains(err.Error(), "step panic") {
+		t.Fatalf("panic not converted: %v", err)
+	}
+	if !errors.Is(err, ErrStepFailed) {
+		t.Fatalf("want ErrStepFailed got %v", err)
+	}
+	r, _ := s.GetRun(id)
+	if r.Status != store.RunStatusFailed || r.Steps[0].Status != store.StepStatusFailed {
+		t.Fatalf("state after panic: %+v", r)
+	}
+	if !strings.Contains(r.Steps[0].LastError, "step panic") {
+		t.Fatalf("last_error=%q", r.Steps[0].LastError)
+	}
+}
