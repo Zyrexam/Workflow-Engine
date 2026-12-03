@@ -625,3 +625,21 @@ func TestOutputSchemaValidPasses(t *testing.T) {
 }
 
 var _ RunStore = (*store.Store)(nil)
+
+func TestMetrics(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	reg.Register(Workflow{Name: "wf", Steps: []Step{{Name: "a", Fn: func(context.Context) error { return nil }}}})
+	m := NewMetrics()
+	w := NewWorker(s, reg, WithOnEvent(m.OnEvent))
+	if _, err := w.Execute(context.Background(), "wf"); err != nil {
+		t.Fatal(err)
+	}
+	snap := m.Snapshot()
+	if snap["event.run.started"] != 1 || snap["event.run.completed"] != 1 || snap["event.step.succeeded"] != 1 {
+		t.Fatalf("snapshot=%v", snap)
+	}
+	if snap["runs.total"] != 1 || snap["steps.total"] != 1 {
+		t.Fatalf("totals=%v", snap)
+	}
+}

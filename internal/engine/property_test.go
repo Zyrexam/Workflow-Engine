@@ -355,3 +355,20 @@ func TestPropSagaReverseOrder(t *testing.T) {
 		return true
 	})
 }
+
+func TestPropMetrics(t *testing.T) {
+	m := NewMetrics()
+	checkProp(t, "Metrics.counts", func(kind EventKind, n int) bool {
+		m2 := NewMetrics()
+		k := n % 50
+		if k < 0 {
+			k = -k
+		}
+		for i := 0; i < k; i++ {
+			m2.OnEvent(Event{Kind: kind})
+		}
+		snap := m2.Snapshot()
+		return snap["event."+string(kind)] == int64(k) && snap["events.total"] == int64(k)
+	})
+	_ = m
+}
