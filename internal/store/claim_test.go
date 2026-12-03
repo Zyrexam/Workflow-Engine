@@ -1,7 +1,9 @@
 package store
 
 import (
+	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -158,5 +160,48 @@ func TestCompleteStepAtomic(t *testing.T) {
 	}
 	if r.Steps[0].FinishedAt == "" {
 		t.Fatal("finished_at not stamped")
+	}
+}
+
+func TestClaimRunForResumeCrossStoreConcurrent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shared.db")
+	s1, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s1.Close()
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+
+	id, err := s1.CreateRun("wf", []string{"a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wins atomic.Int64
+	var wg sync.WaitGroup
+	owner := fmt.Sprintf("worker-%d", os.Getpid())
+	claim := func(s *Store, i int) {
+		defer wg.Done()
+		ok, err := s.ClaimRunForResume(id, owner)
+		if err != nil {
+			t.Errorf("claim: %v", err)
+			return
+		}
+		if ok {
+			wins.Add(1)
+		}
+	}
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go claim(s1, i*2)
+		go claim(s2, i*2+1)
+	}
+	wg.Wait()
+	if wins.Load() != 1 {
+		t.Fatalf("cross-store wins=%d want 1", wins.Load())
 	}
 }
