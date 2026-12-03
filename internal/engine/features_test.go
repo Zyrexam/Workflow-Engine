@@ -542,9 +542,15 @@ func TestNewWorkerOptions(t *testing.T) {
 	reg.Register(Workflow{Name: "wf", Steps: []Step{{Name: "a", Fn: func(context.Context) error { return nil }}}})
 	var events []Event
 	w := NewWorker(s, reg, WithRunTimeout(time.Minute), WithRetry(&RetryPolicy{MaxAttempts: 1, Sleep: noopSleep}), WithOnEvent(func(e Event) { events = append(events, e) }), WithOwner("o"))
-	if w.RunTimeout != time.Minute || w.Retry.MaxAttempts != 1 || w.Owner != "o" { t.Fatalf("options not applied: %+v", w) }
-	if _, err := w.Execute(context.Background(), "wf"); err != nil { t.Fatal(err) }
-	if len(events) == 0 { t.Fatal("OnEvent not wired") }
+	if w.RunTimeout != time.Minute || w.Retry.MaxAttempts != 1 || w.Owner != "o" {
+		t.Fatalf("options not applied: %+v", w)
+	}
+	if _, err := w.Execute(context.Background(), "wf"); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) == 0 {
+		t.Fatal("OnEvent not wired")
+	}
 }
 
 func TestStepInputRich(t *testing.T) {
@@ -556,9 +562,64 @@ func TestStepInputRich(t *testing.T) {
 		return nil, nil
 	}}}})
 	w := NewWorker(s, reg)
-	if _, err := w.Execute(context.Background(), "wf"); err != nil { t.Fatal(err) }
-	if got.Store != s { t.Fatal("StepInput.Store not set") }
-	if got.Log == nil { t.Fatal("StepInput.Log not set") }
-	if got.Emit == nil { t.Fatal("StepInput.Emit not set") }
-	if got.Attempt != 1 { t.Fatalf("attempt=%d", got.Attempt) }
+	if _, err := w.Execute(context.Background(), "wf"); err != nil {
+		t.Fatal(err)
+	}
+	if got.Store != s {
+		t.Fatal("StepInput.Store not set")
+	}
+	if got.Log == nil {
+		t.Fatal("StepInput.Log not set")
+	}
+	if got.Emit == nil {
+		t.Fatal("StepInput.Emit not set")
+	}
+	if got.Attempt != 1 {
+		t.Fatalf("attempt=%d", got.Attempt)
+	}
+}
+
+func TestOutputSchemaValidation(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	reg.Register(Workflow{Name: "wf", Steps: []Step{{
+		Name: "a",
+		FnWithOutput: func(ctx context.Context, in StepInput) (StepOutput, error) {
+			return map[string]any{"n": "not-a-number"}, nil
+		},
+		OutputSchema: func(out StepOutput) error {
+			m, ok := out.(map[string]any)
+			if !ok {
+				return errors.New("want object")
+			}
+			if _, ok := m["n"].(float64); !ok {
+				return errors.New("n must be number")
+			}
+			return nil
+		},
+	}}})
+	w := NewWorker(s, reg, WithRetry(&RetryPolicy{MaxAttempts: 3, Sleep: noopSleep}))
+	id, err := w.Execute(context.Background(), "wf")
+	if err == nil {
+		t.Fatal("expected schema validation failure")
+	}
+	r, _ := s.GetRun(id)
+	if r.Steps[0].Status != store.StepStatusFailed {
+		t.Fatalf("status=%s", r.Steps[0].Status)
+	}
+	if r.Steps[0].Attempts != 1 {
+		t.Fatalf("schema validation must be permanent (1 attempt), got %d", r.Steps[0].Attempts)
+	}
+}
+
+func TestOutputSchemaValidPasses(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	reg.Register(Workflow{Name: "wf", Steps: []Step{{
+		Name: "a", FnWithOutput: func(ctx context.Context, in StepInput) (StepOutput, error) { return map[string]any{"n": 1}, nil },
+		OutputSchema: func(out StepOutput) error { return nil },
+	}}})
+	if _, err := NewWorker(s, reg).Execute(context.Background(), "wf"); err != nil {
+		t.Fatal(err)
+	}
 }

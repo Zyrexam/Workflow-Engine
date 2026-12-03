@@ -40,6 +40,7 @@ type Step struct {
 	Timeout      time.Duration    // 0 = no per-step deadline
 	MaxAttempts  int              // 0 = inherit Worker.Retry policy
 	Compensate   StepFunc
+	OutputSchema func(StepOutput) error
 }
 
 type Workflow struct {
@@ -263,6 +264,11 @@ func (w *Worker) runSteps(ctx context.Context, log *slog.Logger, runID int64, wo
 				raw, merr := marshalOutput(out)
 				if merr != nil {
 					return w.failStep(ctx, log, runID, workflowName, runIndex, st.Name, attempts, dur, store.DLQOutput, merr, steps)
+				}
+				if st.OutputSchema != nil {
+					if serr := st.OutputSchema(out); serr != nil {
+						return w.failStep(ctx, log, runID, workflowName, runIndex, st.Name, attempts, dur, store.DLQOutput, Permanent(fmt.Errorf("output schema validation failed: %w", serr)), steps)
+					}
 				}
 				if err := w.Store.CompleteStep(runID, runIndex, attempts, raw); err != nil {
 					return err
