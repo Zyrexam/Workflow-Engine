@@ -80,6 +80,9 @@ func DefaultBackoff(attempt int) time.Duration {
 }
 
 func SleepWithContext(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if d > 0 {
 		timer := time.NewTimer(d)
 		defer timer.Stop()

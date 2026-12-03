@@ -41,7 +41,8 @@ type Step struct {
 type Workflow struct {
 	Name    string
 	Steps   []Step
-	Timeout time.Duration // 0 = no per-workflow deadline (falls back to Worker.RunTimeout)
+	Timeout time.Duration
+	Version string
 }
 
 type Registry struct {
@@ -176,7 +177,7 @@ func (w *Worker) Execute(ctx context.Context, name string) (int64, error) {
 	for i, st := range wf.Steps {
 		stepNames[i] = st.Name
 	}
-	runID, err := w.Store.CreateRun(wf.Name, stepNames)
+	runID, err := w.Store.CreateRun(wf.Name, stepNames, wf.Version, wf.Snapshot())
 	if err != nil {
 		return 0, err
 	}
@@ -338,4 +339,23 @@ func marshalOutput(out StepOutput) (string, error) {
 		return "", Permanent(fmt.Errorf("step output is not JSON-serializable: %w", err))
 	}
 	return string(b), nil
+}
+
+func (w Workflow) Snapshot() string {
+	type stepSnap struct {
+		Name        string        `json:"name"`
+		Timeout     time.Duration `json:"timeout_ns,omitempty"`
+		MaxAttempts int           `json:"max_attempts,omitempty"`
+	}
+	type wfSnap struct {
+		Name    string     `json:"name"`
+		Version string     `json:"version,omitempty"`
+		Steps   []stepSnap `json:"steps"`
+	}
+	snap := wfSnap{Name: w.Name, Version: w.Version, Steps: make([]stepSnap, len(w.Steps))}
+	for i, st := range w.Steps {
+		snap.Steps[i] = stepSnap{Name: st.Name, Timeout: st.Timeout, MaxAttempts: st.MaxAttempts}
+	}
+	b, _ := json.Marshal(snap)
+	return string(b)
 }

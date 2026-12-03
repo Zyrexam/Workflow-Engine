@@ -7,8 +7,8 @@ A durable, resumable workflow engine in Go. **Code is the source of truth.**
 - `singlefile/main.go` — self-contained single-file mirror (local-only, subset). `internal/` import-protected.
 - `go.mod`, `SPEC.md`, `README.md`, `go-guide.md`, `examples/`.
 
-## Invocation
-- `poteto-mode`: if available in your environment, invoke it first and follow its playbooks (bug→bug-fix, PR→babysit/shipping/opening-a-pr, feature→feature, read-only→investigation). It is not present in this harness. Per-role subagent models from pstack; don't pick ad-hoc.
+## Invocation (@poteto-mode, always applied)
+- `poteto-mode`: **always invoke + apply.** Follow playbooks (bug→bug-fix, PR→babysit/shipping/opening-a-pr, feature→feature, read-only→investigation). Apply principles + reply style; not all subagent types/models are available in every harness. Per-role subagent models from pstack; don't pick ad-hoc.
 
 ## Project discovery
 - Read `go.mod`, `Makefile`, `.github/workflows`, existing layout/naming/error patterns; use exact format/lint/typecheck/test commands. Never copy workarounds; fix root causes, not symptoms; no broad `catch`, unchecked casts, or arbitrary sleeps.

@@ -33,9 +33,15 @@ func (w *Worker) Resume(ctx context.Context, runID int64) (int64, error) {
 		return runID, fmt.Errorf("%w: workflow %q of run %d is no longer registered (registered: %v)",
 			ErrWorkflowNotFound, run.Workflow, runID, w.Reg.List())
 	}
+	if run.WorkflowVersion != "" && wf.Version != "" && wf.Version != run.WorkflowVersion {
+		return runID, fmt.Errorf("%w: workflow %q version %q registered, %q recorded for run %d", ErrWorkflowVersion, run.Workflow, wf.Version, run.WorkflowVersion, runID)
+	}
 	if len(wf.Steps) != len(run.Steps) {
 		return runID, fmt.Errorf("%w: workflow %q has %d steps registered, %d recorded for run %d",
 			ErrWorkflowChanged, run.Workflow, len(wf.Steps), len(run.Steps), runID)
+	}
+	if run.Definition != "" && run.Definition != wf.Snapshot() {
+		return runID, fmt.Errorf("%w: workflow %q registered definition differs from snapshot recorded for run %d", ErrWorkflowChanged, run.Workflow, runID)
 	}
 	for i := range wf.Steps {
 		if wf.Steps[i].Name != run.Steps[i].Name {

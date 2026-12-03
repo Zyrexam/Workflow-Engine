@@ -381,3 +381,45 @@ func TestRecoverFailed(t *testing.T) {
 		t.Fatalf("not recovered: %s", r.Status)
 	}
 }
+
+func TestWorkflowVersionMismatch(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	id, _ := s.CreateRun("wf", []string{"a"}, "v1", `{"name":"wf","version":"v1","steps":[{"name":"a"}]}`)
+	s.SetStepProgress(id, 0, store.StepStatusCompleted, 1, "")
+	reg.Register(Workflow{Name: "wf", Version: "v2", Steps: []Step{{Name: "a", Fn: func(context.Context) error { return nil }}}})
+	_, err := (&Worker{Store: s, Reg: reg}).Resume(context.Background(), id)
+	if !errors.Is(err, ErrWorkflowVersion) {
+		t.Fatalf("want ErrWorkflowVersion got %v", err)
+	}
+}
+
+func TestWorkflowSnapshotPersisted(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	reg.Register(Workflow{Name: "wf", Version: "v1", Steps: []Step{{Name: "a", MaxAttempts: 4, Fn: func(context.Context) error { return nil }}}})
+	wf, _ := reg.Get("wf")
+	id, err := (&Worker{Store: s, Reg: reg}).Execute(context.Background(), "wf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, _ := s.GetRun(id)
+	if r.WorkflowVersion != "v1" {
+		t.Fatalf("version=%q", r.WorkflowVersion)
+	}
+	if r.Definition == "" || r.Definition != wf.Snapshot() {
+		t.Fatalf("definition=%q", r.Definition)
+	}
+}
+
+func TestWorkflowSnapshotReplayMismatch(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	reg.Register(Workflow{Name: "wf", Steps: []Step{{Name: "a", Fn: func(context.Context) error { return nil }}}})
+	id, _ := s.CreateRun("wf", []string{"a"}, "", `{"name":"wf","steps":[{"name":"a","max_attempts":9}]}`)
+	s.SetStepProgress(id, 0, store.StepStatusPending, 0, "")
+	_, err := (&Worker{Store: s, Reg: reg}).Resume(context.Background(), id)
+	if !errors.Is(err, ErrWorkflowChanged) {
+		t.Fatalf("want ErrWorkflowChanged got %v", err)
+	}
+}

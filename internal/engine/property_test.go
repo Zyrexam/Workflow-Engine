@@ -185,7 +185,7 @@ func TestPropContextCanceledNotRetryableSleep(t *testing.T) {
 	checkProp(t, "SleepWithContext.canceled", func(d int64) bool {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		delay := time.Duration(math.Abs(float64(d%int64(time.Millisecond)))) + 1
+		delay := time.Duration(math.Abs(float64(d%1000))) + 1
 		err := SleepWithContext(ctx, delay)
 		return err != nil && errors.Is(err, context.Canceled)
 	})
@@ -271,4 +271,19 @@ func TestPropStepContextCanceledPromptly(t *testing.T) {
 	if !errors.Is(captured.Err(), context.Canceled) {
 		t.Fatalf("per-step context not canceled promptly (defer-cancel accumulation?): %v", captured.Err())
 	}
+}
+
+func TestPropWorkflowSnapshot(t *testing.T) {
+	checkProp(t, "Workflow.Snapshot.roundtrip", func(name, version, stepName string, timeout int64, maxAttempts int) bool {
+		if name == "" || stepName == "" {
+			return true
+		}
+		wf := Workflow{Name: name, Version: version, Steps: []Step{{Name: stepName, Timeout: time.Duration(timeout % int64(time.Hour)), MaxAttempts: maxAttempts % 20}}}
+		snap := wf.Snapshot()
+		var v map[string]any
+		if json.Unmarshal([]byte(snap), &v) != nil {
+			return false
+		}
+		return v["name"] == name && len(snap) > 0 && wf.Snapshot() == snap
+	})
 }

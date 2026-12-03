@@ -38,15 +38,17 @@ const (
 )
 
 type Run struct {
-	ID         int64     `json:"id"`
-	Workflow   string    `json:"workflow"`
-	Status     RunStatus `json:"status"`
-	CreatedAt  string    `json:"created_at"`
-	UpdatedAt  string    `json:"updated_at"`
-	StartedAt  string    `json:"started_at,omitempty"`
-	FinishedAt string    `json:"finished_at,omitempty"`
-	LastError  string    `json:"last_error,omitempty"`
-	Steps      []StepRun `json:"steps"`
+	ID              int64     `json:"id"`
+	Workflow        string    `json:"workflow"`
+	Status          RunStatus `json:"status"`
+	CreatedAt       string    `json:"created_at"`
+	UpdatedAt       string    `json:"updated_at"`
+	StartedAt       string    `json:"started_at,omitempty"`
+	FinishedAt      string    `json:"finished_at,omitempty"`
+	LastError       string    `json:"last_error,omitempty"`
+	WorkflowVersion string    `json:"workflow_version,omitempty"`
+	Definition      string    `json:"definition,omitempty"`
+	Steps           []StepRun `json:"steps"`
 }
 
 type StepRun struct {
@@ -101,6 +103,7 @@ CREATE TABLE IF NOT EXISTS runs (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	workflow TEXT NOT NULL,
 	status TEXT NOT NULL,
+	workflow_version TEXT, definition TEXT,
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	started_at DATETIME,
@@ -158,6 +161,8 @@ CREATE INDEX IF NOT EXISTS idx_dlq_run ON dlq(run_id);
 		{column: "started_at", addDDL: `ALTER TABLE runs ADD COLUMN started_at DATETIME`},
 		{column: "finished_at", addDDL: `ALTER TABLE runs ADD COLUMN finished_at DATETIME`},
 		{column: "last_error", addDDL: `ALTER TABLE runs ADD COLUMN last_error TEXT`},
+		{column: "workflow_version", addDDL: `ALTER TABLE runs ADD COLUMN workflow_version TEXT`},
+		{column: "definition", addDDL: `ALTER TABLE runs ADD COLUMN definition TEXT`},
 	}
 	if err := migrate(db, "runs", runMigrations); err != nil {
 		return err
@@ -216,14 +221,21 @@ func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 
-func (s *Store) CreateRun(workflow string, stepNames []string) (int64, error) {
+func (s *Store) CreateRun(workflow string, stepNames []string, extras ...string) (int64, error) {
+	version, definition := "", ""
+	if len(extras) > 0 {
+		version = extras[0]
+	}
+	if len(extras) > 1 {
+		definition = extras[1]
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, fmt.Errorf("create run: %w", err)
 	}
 	defer tx.Rollback()
 
-	res, err := tx.Exec(`INSERT INTO runs (workflow, status) VALUES (?, ?)`, workflow, RunStatusPending)
+	res, err := tx.Exec(`INSERT INTO runs (workflow, status, workflow_version, definition) VALUES (?, ?, ?, ?)`, workflow, RunStatusPending, version, definition)
 	if err != nil {
 		return 0, fmt.Errorf("insert run: %w", err)
 	}
@@ -554,8 +566,8 @@ func (s *Store) ListRuns(status string, limit, offset int) ([]Run, error) {
 
 func (s *Store) GetRun(runID int64) (Run, error) {
 	run := Run{ID: runID, Steps: []StepRun{}}
-	err := s.db.QueryRow(`SELECT workflow, status, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(started_at,''), COALESCE(finished_at,''), COALESCE(last_error,'') FROM runs WHERE id = ?`, runID).
-		Scan(&run.Workflow, &run.Status, &run.CreatedAt, &run.UpdatedAt, &run.StartedAt, &run.FinishedAt, &run.LastError)
+	err := s.db.QueryRow(`SELECT workflow, status, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(started_at,''), COALESCE(finished_at,''), COALESCE(last_error,''), COALESCE(workflow_version,''), COALESCE(definition,'') FROM runs WHERE id = ?`, runID).
+		Scan(&run.Workflow, &run.Status, &run.CreatedAt, &run.UpdatedAt, &run.StartedAt, &run.FinishedAt, &run.LastError, &run.WorkflowVersion, &run.Definition)
 	if errors.Is(err, sql.ErrNoRows) {
 		return run, fmt.Errorf("%w: %d", ErrRunNotFound, runID)
 	}
