@@ -32,8 +32,6 @@ func (r *recorder) step(name string, failN int) Step {
 	}}
 }
 
-// TestResumeSkipsCompletedSteps: step0 completed in the store; resume must
-// not call its Fn.
 func TestResumeSkipsCompletedSteps(t *testing.T) {
 	s := openEngineStore(t)
 	reg := NewRegistry()
@@ -77,8 +75,6 @@ func TestResumeSkipsCompletedSteps(t *testing.T) {
 	}
 }
 
-// TestResumeResolvesFromStore: fresh Worker (no shared memory), run marked
-// completed through store only; resume finishes it.
 func TestResumeResolvesFromStore(t *testing.T) {
 	s := openEngineStore(t)
 	reg := NewRegistry()
@@ -108,7 +104,6 @@ func TestResumeResolvesFromStore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Fresh worker: no in-memory context. Stale "running" step2 must re-run.
 	if _, err := (&Worker{Store: s, Reg: reg}).Resume(context.Background(), runID); err != nil {
 		t.Fatal(err)
 	}
@@ -232,8 +227,6 @@ func TestResumeBackoffCancelMarksCorrectStep(t *testing.T) {
 		},
 		IsRetryable: IsRetryable,
 	}
-	// Regression: the sleep-cancel path once marked the slice index instead of
-	// the absolute run index, failing "done" instead of "target".
 	_, err = (&Worker{Store: s, Reg: reg, Retry: pol}).Resume(ctx, runID)
 	if err == nil {
 		t.Fatal("expected cancellation error")
@@ -293,7 +286,6 @@ func TestResumeAllCompletedMarksRunCompleted(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Crash after last step completed but before the run row was updated.
 	if _, err := (&Worker{Store: s, Reg: reg}).Resume(context.Background(), runID); err != nil {
 		t.Fatal(err)
 	}

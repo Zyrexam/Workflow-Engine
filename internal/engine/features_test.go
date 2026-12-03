@@ -38,14 +38,12 @@ func TestStepOutputFlowsToLaterSteps(t *testing.T) {
 	if _, err := (&Worker{Store: s, Reg: reg}).Execute(context.Background(), "flow"); err != nil {
 		t.Fatal(err)
 	}
-	// Previous is output of immediately preceding step ("middle" -> "x")
 	if gotPrev != "x" {
 		t.Fatalf("Previous=%v want x", gotPrev)
 	}
 	if len(gotOutputs) != 2 {
 		t.Fatalf("Outputs len=%d want 2: %v", len(gotOutputs), gotOutputs)
 	}
-	// first output restored (map deserialized from JSON)
 	m, ok := gotOutputs[0].(map[string]any)
 	if !ok || m["n"].(float64) != 41 {
 		t.Fatalf("first output=%v", gotOutputs[0])
@@ -90,7 +88,6 @@ func TestOutputPersistedRestoredOnResume(t *testing.T) {
 	}
 
 	id, _ := s.CreateRun("r", []string{"a", "b"})
-	// step0 completed WITH persisted output; step1 pending
 	s.SetStepProgress(id, 0, store.StepStatusCompleted, 1, "")
 	s.SetStepOutput(id, 0, `{"key":"value"}`)
 	s.SetStepProgress(id, 1, store.StepStatusPending, 0, "")
@@ -120,7 +117,6 @@ func TestNonSerializableOutputIsPermanent(t *testing.T) {
 	if !errors.Is(err, ErrStepFailed) {
 		t.Fatalf("want ErrStepFailed, got %v", err)
 	}
-	// permanent: not retried (single attempt)
 	r, _ := s.GetRun(1)
 	if r.Steps[0].Attempts != 1 {
 		t.Fatalf("attempts=%d want 1 (permanent)", r.Steps[0].Attempts)
@@ -176,8 +172,6 @@ func TestContextCanceledNotRetryable(t *testing.T) {
 		t.Fatal("context.Canceled must not be retryable")
 	}
 	if IsRetryable(context.DeadlineExceeded) == false {
-		// per-step timeout may clear on retry; parent-deadline failure is
-		// caught by the canceled backoff. Just documenting current behavior.
 		t.Log("context.DeadlineExceeded is retryable by default")
 	}
 }
@@ -217,7 +211,6 @@ func TestResumeWorkflowChanged(t *testing.T) {
 	id, _ := s.CreateRun("wf", []string{"a", "b"})
 	s.SetStepProgress(id, 0, store.StepStatusCompleted, 1, "")
 
-	// registered workflow with renamed step
 	reg := NewRegistry()
 	reg.Register(Workflow{Name: "wf", Steps: []Step{
 		{Name: "a", Fn: func(ctx context.Context) error { return nil }},
@@ -228,7 +221,6 @@ func TestResumeWorkflowChanged(t *testing.T) {
 		t.Fatalf("want ErrWorkflowChanged got %v", err)
 	}
 
-	// shape change
 	reg2 := NewRegistry()
 	reg2.Register(Workflow{Name: "wf", Steps: []Step{{Name: "a", Fn: func(ctx context.Context) error { return nil }}}})
 	_, err = (&Worker{Store: s, Reg: reg2}).Resume(context.Background(), id)
@@ -265,7 +257,6 @@ func TestResumeAllIncomplete(t *testing.T) {
 	reg := NewRegistry()
 	reg.Register(Workflow{Name: "wf", Steps: []Step{{Name: "a", Fn: func(ctx context.Context) error { return nil }}}})
 
-	// two incomplete runs + one completed
 	id1, _ := s.CreateRun("wf", []string{"a"})
 	id2, _ := s.CreateRun("wf", []string{"a"})
 	idDone, _ := s.CreateRun("wf", []string{"a"})
@@ -282,14 +273,12 @@ func TestResumeAllIncomplete(t *testing.T) {
 	if len(errs) != 0 {
 		t.Fatalf("errors: %v", errs)
 	}
-	// incomplete ones completed
 	for _, id := range []int64{id1, id2} {
 		r, _ := s.GetRun(id)
 		if r.Status != store.RunStatusCompleted {
 			t.Fatalf("run %d status=%s", id, r.Status)
 		}
 	}
-	// count check: completed run not re-run
 	r, _ := s.GetRun(idDone)
 	if r.Status != store.RunStatusCompleted {
 		t.Fatal("completed run touched")

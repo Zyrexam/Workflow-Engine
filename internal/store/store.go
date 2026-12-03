@@ -1,12 +1,3 @@
-// Package store persists workflow runs and per-step progress in SQLite.
-//
-// The schema is versioned-free: tables are created on Open and missing
-// columns are added in place (forward migration). All timestamps are stored
-// as UTC strings in SQLite's CURRENT_TIMESTAMP format ("YYYY-MM-DD HH:MM:SS").
-//
-// Concurrency: a single connection is used (SQLite serializes writes) and
-// PRAGMA busy_timeout is set, so concurrent goroutines and processes sharing
-// one database file are safe. Cross-process claiming is atomic.
 package store
 
 import (
@@ -26,10 +17,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// ErrRunNotFound is returned when a run id has no row.
 var ErrRunNotFound = errors.New("run not found")
 
-// RunStatus is the lifecycle state of a run.
 type RunStatus string
 
 const (
@@ -39,7 +28,6 @@ const (
 	RunStatusFailed    RunStatus = "failed"
 )
 
-// StepStatus is the lifecycle state of a single step within a run.
 type StepStatus string
 
 const (
@@ -49,7 +37,6 @@ const (
 	StepStatusFailed    StepStatus = "failed"
 )
 
-// Run is a persisted workflow run plus its per-step state.
 type Run struct {
 	ID         int64     `json:"id"`
 	Workflow   string    `json:"workflow"`
@@ -62,7 +49,6 @@ type Run struct {
 	Steps      []StepRun `json:"steps"`
 }
 
-// StepRun is the persisted state of one step.
 type StepRun struct {
 	ID         int64      `json:"id"`
 	RunID      int64      `json:"run_id"`
@@ -76,13 +62,10 @@ type StepRun struct {
 	FinishedAt string     `json:"finished_at,omitempty"`
 }
 
-// Store is a handle to a SQLite database file.
 type Store struct {
 	db *sql.DB
 }
 
-// Open opens (creating if needed) the SQLite store at path, applies pragmas,
-// and migrates the schema. Parent directories are created.
 func Open(path string) (*Store, error) {
 	if dir := filepath.Dir(path); dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -93,8 +76,6 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open store: %w", err)
 	}
-	// One connection: serializes in-process writes; SQLite serializes
-	// cross-process writes. busy_timeout avoids spurious "database is locked".
 	db.SetMaxOpenConns(1)
 	for _, pragma := range []string{
 		`PRAGMA journal_mode=WAL;`,
@@ -146,7 +127,6 @@ CREATE TABLE IF NOT EXISTS steps (
 		return fmt.Errorf("init schema: %w", err)
 	}
 
-	// Forward migrations for databases created by older versions.
 	stepMigrations := []migration{
 		{column: "attempts", addDDL: `ALTER TABLE steps ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`},
 		{column: "last_error", addDDL: `ALTER TABLE steps ADD COLUMN last_error TEXT`},
@@ -219,14 +199,10 @@ func tableColumns(db *sql.DB, table string) (map[string]bool, error) {
 	return cols, rows.Err()
 }
 
-// Close closes the underlying database.
 func (s *Store) Close() error { return s.db.Close() }
 
-// Ping verifies the database is reachable.
 func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 
-// CreateRun inserts a run (pending) plus one pending step row per name in a
-// single transaction (all-or-nothing).
 func (s *Store) CreateRun(workflow string, stepNames []string) (int64, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -254,7 +230,6 @@ func (s *Store) CreateRun(workflow string, stepNames []string) (int64, error) {
 	return runID, nil
 }
 
-// DeleteRun removes a run and its steps (ON DELETE CASCADE).
 func (s *Store) DeleteRun(runID int64) error {
 	res, err := s.db.Exec(`DELETE FROM runs WHERE id = ?`, runID)
 	if err != nil {
@@ -263,10 +238,6 @@ func (s *Store) DeleteRun(runID int64) error {
 	return requireRow("run", runID, res)
 }
 
-// AcquireLease takes a lease on a run for owner. Returns false if another
-// owner holds an unexpired lease. The token identifies this claim; release it
-// with ReleaseLease. (Explicit resume uses ClaimRunForResume, which recovers
-// stale leases.)
 func (s *Store) AcquireLease(runID int64, owner string) (token string, ok bool, err error) {
 	token = newToken()
 	res, err := s.db.Exec(`UPDATE runs SET lease_token = ?, lease_owner = ?, lease_expires_at = datetime('now','+30 seconds'), updated_at = CURRENT_TIMESTAMP
@@ -282,8 +253,6 @@ func (s *Store) AcquireLease(runID int64, owner string) (token string, ok bool, 
 	return token, n > 0, nil
 }
 
-// RenewLease extends an existing lease. Returns false if the token no longer
-// matches (lease was reclaimed).
 func (s *Store) RenewLease(runID int64, token string, ttlSeconds int) (bool, error) {
 	if ttlSeconds <= 0 {
 		ttlSeconds = 30
@@ -300,7 +269,6 @@ func (s *Store) RenewLease(runID int64, token string, ttlSeconds int) (bool, err
 	return n > 0, nil
 }
 
-// ReleaseLease clears a lease held under token.
 func (s *Store) ReleaseLease(runID int64, token string) error {
 	_, err := s.db.Exec(`UPDATE runs SET lease_token = NULL, lease_owner = NULL, lease_expires_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
 		WHERE id = ? AND lease_token = ?`, runID, token)
@@ -310,20 +278,6 @@ func (s *Store) ReleaseLease(runID int64, token string) error {
 	return nil
 }
 
-// ClaimRunForResume atomically claims a resumable run for crash recovery.
-//
-// Semantics (single-process durable engine; "distributed workers" is a
-// non-goal): a run in pending/running/failed state is claimable. A run
-// interrupted by a killed process leaves a stale lease; it is reclaimable
-// because the lease has expired OR the recorded owner process is no longer
-// alive. A run whose lease is currently held by a DIFFERENT LIVE owner is
-// NOT claimable. Concurrent claimants are serialized under BEGIN IMMEDIATE
-// and a claim_version compare-and-swap, so exactly one concurrent claimant
-// wins.
-//
-// owner identifies the claimant (liveness identity); default
-// "worker-<pid>". The claim token (random) identifies this claim for
-// ReleaseLease. Returns (claimed, error); call ReleaseLease when finished.
 func (s *Store) ClaimRunForResume(runID int64, args ...string) (bool, error) {
 	owner := fmt.Sprintf("worker-%d", os.Getpid())
 	if len(args) > 0 && args[0] != "" {
@@ -397,10 +351,6 @@ func (s *Store) ClaimRunForResume(runID int64, args ...string) (bool, error) {
 	return true, nil
 }
 
-// leaseAvailable reports whether a claimant holding `claimantToken` may take
-// a lease given current lease state. Claimable if no token, it is already
-// this claim's token, the lease is expired, or the holding owner process is
-// no longer alive.
 func leaseAvailable(token, holderOwner, expiresAt, claimantToken string) bool {
 	if token == "" {
 		return true
@@ -417,8 +367,6 @@ func leaseAvailable(token, holderOwner, expiresAt, claimantToken string) bool {
 	return false
 }
 
-// timestampAfter parses SQLite CURRENT_TIMESTAMP ("2006-01-02 15:04:05", UTC)
-// and reports whether t is after ref.
 func timestampAfter(s string, ref time.Time) bool {
 	for _, layout := range []string{"2006-01-02 15:04:05", time.RFC3339Nano, time.RFC3339} {
 		if t, err := time.Parse(layout, s); err == nil {
@@ -428,8 +376,6 @@ func timestampAfter(s string, ref time.Time) bool {
 	return false // unknown format -> treat as expired
 }
 
-// ownerAlive reports whether a lease-owner identity's process is still alive.
-// Owners are "worker-<pid>"; unparseable owners are treated as not alive.
 func ownerAlive(owner string) bool {
 	pidStr := strings.TrimSpace(strings.TrimPrefix(owner, "worker-"))
 	if pidStr == "" {
@@ -460,9 +406,6 @@ func processAlive(pid int) bool {
 	return false
 }
 
-// SetRunStatus updates run status. Transitions into running stamp started_at
-// (once); transitions into completed/failed stamp finished_at, clear the
-// lease, and are terminal. Re-entering running/pending clears finished_at.
 func (s *Store) SetRunStatus(runID int64, status RunStatus) error {
 	terminal := status == RunStatusCompleted || status == RunStatusFailed
 	res, err := s.db.Exec(`
@@ -490,7 +433,6 @@ WHERE id = ?`,
 	return requireRow("run", runID, res)
 }
 
-// SetRunError records the run-level last_error message.
 func (s *Store) SetRunError(runID int64, msg string) error {
 	res, err := s.db.Exec(`UPDATE runs SET last_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, msg, runID)
 	if err != nil {
@@ -499,7 +441,6 @@ func (s *Store) SetRunError(runID int64, msg string) error {
 	return requireRow("run", runID, res)
 }
 
-// SetStepStatus updates only a step's status (progress fields preserved).
 func (s *Store) SetStepStatus(runID int64, stepIndex int, status StepStatus) error {
 	res, err := s.db.Exec(`UPDATE steps SET status = ? WHERE run_id = ? AND idx = ?`, status, runID, stepIndex)
 	if err != nil {
@@ -508,10 +449,6 @@ func (s *Store) SetStepStatus(runID int64, stepIndex int, status StepStatus) err
 	return requireRow("step", stepIndex, res)
 }
 
-// SetStepProgress persists a step transition: status, cumulative attempts
-// (never decreases), and last error. Stamps started_at on first running and
-// finished_at on completed/failed. Also renews the run lease (heartbeat) if
-// one is held. Persisted attempts are not reset by a pending reset on resume.
 func (s *Store) SetStepProgress(runID int64, stepIndex int, status StepStatus, attempts int, lastError string) error {
 	res, err := s.db.Exec(`
 UPDATE steps SET
@@ -536,7 +473,6 @@ WHERE run_id = ? AND idx = ?`,
 	return nil
 }
 
-// SetStepOutput stores a step's output (raw JSON string; "" clears it).
 func (s *Store) SetStepOutput(runID int64, stepIndex int, output string) error {
 	var v any
 	if output != "" {
@@ -549,8 +485,31 @@ func (s *Store) SetStepOutput(runID int64, stepIndex int, output string) error {
 	return requireRow("step", stepIndex, res)
 }
 
-// ListRuns returns runs (without steps) newest first. status filter is
-// optional; limit<=0 defaults to 50; offset pages.
+func (s *Store) CompleteStep(runID int64, stepIndex int, attempts int, output string) error {
+	var v any
+	if output != "" {
+		v = output
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("complete step: %w", err)
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE steps SET status=?, attempts=MAX(attempts,?), last_error='', output=?, started_at=COALESCE(started_at,CURRENT_TIMESTAMP), finished_at=CURRENT_TIMESTAMP WHERE run_id=? AND idx=?`,
+		StepStatusCompleted, attempts, v, runID, stepIndex)
+	if err != nil {
+		return fmt.Errorf("complete step: %w", err)
+	}
+	if err := requireRow("step", stepIndex, res); err != nil {
+		return err
+	}
+	_, _ = tx.Exec(`UPDATE runs SET lease_expires_at=datetime('now','+30 seconds'), updated_at=CURRENT_TIMESTAMP WHERE id=? AND lease_token IS NOT NULL`, runID)
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("complete step: commit: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) ListRuns(status string, limit, offset int) ([]Run, error) {
 	if limit <= 0 {
 		limit = 50
@@ -580,8 +539,6 @@ func (s *Store) ListRuns(status string, limit, offset int) ([]Run, error) {
 	return out, rows.Err()
 }
 
-// GetRun returns a run and its steps ordered by index. ErrRunNotFound if the
-// id is unknown.
 func (s *Store) GetRun(runID int64) (Run, error) {
 	run := Run{ID: runID, Steps: []StepRun{}}
 	err := s.db.QueryRow(`SELECT workflow, status, COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(started_at,''), COALESCE(finished_at,''), COALESCE(last_error,'') FROM runs WHERE id = ?`, runID).

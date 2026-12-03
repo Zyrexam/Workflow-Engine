@@ -1,4 +1,3 @@
-// Command workflow is a CLI over the durable workflow engine.
 package main
 
 import (
@@ -19,7 +18,6 @@ import (
 	"github.com/Zyrexam/Workflow-Engine/internal/store"
 )
 
-// Version is the CLI version.
 const Version = "0.2.0"
 
 func main() {
@@ -112,7 +110,6 @@ func exitErr(err error, out output) int {
 	} else {
 		slog.Error(err.Error())
 	}
-	// not-found on read-only queries is still a runtime error (exit 1)
 	return 1
 }
 
@@ -216,7 +213,6 @@ func runCmd(ctx context.Context, out output, dbPath, configPath string, timeout 
 
 	w := &engine.Worker{Store: st, Reg: reg, RunTimeout: timeout}
 	runID, execErr := w.Execute(ctx, workflowName)
-	// print persisted state even on failure, if we have a run id
 	if runID != 0 {
 		if r, gerr := st.GetRun(runID); gerr == nil {
 			out.emit(r, formatRun(r))

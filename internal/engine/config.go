@@ -9,9 +9,6 @@ import (
 	"time"
 )
 
-// stepConfig accepts either a bare string ("step-name") or an object:
-// {"name": "...", "timeout_seconds": N, "max_attempts": N}. The step NAME is
-// the handler key; handler functions are provided by the embedding app.
 type stepConfig struct {
 	Name        string
 	Timeout     int
@@ -49,8 +46,6 @@ type workflowConfig struct {
 	} `json:"workflows"`
 }
 
-// LoadWorkflows reads a JSON workflow config. Each step name must have a
-// matching handler in handlers. Returns validated Workflows ready to Register.
 func LoadWorkflows(path string, handlers map[string]StepFunc) ([]Workflow, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {

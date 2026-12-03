@@ -5,7 +5,6 @@ import (
 	"time"
 )
 
-// EventKind identifies a lifecycle event.
 type EventKind string
 
 const (
@@ -19,7 +18,6 @@ const (
 	EventStepFailed    EventKind = "step.failed"
 )
 
-// Event is emitted to Worker.OnEvent. Err is set on failure events.
 type Event struct {
 	Kind        EventKind     `json:"kind"`
 	Time        time.Time     `json:"time"`
@@ -35,7 +33,6 @@ type Event struct {
 	ErrString   string        `json:"error,omitempty"`
 }
 
-// MarshalJSON fills ErrString from Err for serialization.
 func (e Event) MarshalJSON() ([]byte, error) {
 	type alias Event
 	a := alias(e)

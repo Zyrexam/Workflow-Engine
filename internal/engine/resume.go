@@ -9,15 +9,6 @@ import (
 	"github.com/Zyrexam/Workflow-Engine/internal/store"
 )
 
-// Resume continues a run from persisted state only: every step recorded
-// completed is skipped (its persisted output is restored for later steps);
-// pending/running/failed steps are re-run with the retry policy. A completed
-// run is a no-op reported through ErrRunCompleted.
-//
-// Crash recovery: an interrupted run (e.g. killed process) leaves a stale
-// lease; explicit resume reclaims it. The currently-registered workflow must
-// match the persisted run shape AND step names. The overall deadline applies
-// once. Attempts are cumulative across resumes.
 func (w *Worker) Resume(ctx context.Context, runID int64) (int64, error) {
 	if err := w.validate(); err != nil {
 		return 0, err
@@ -75,7 +66,6 @@ func (w *Worker) Resume(ctx context.Context, runID int64) (int64, error) {
 	defer w.Store.ReleaseLease(runID, token)
 	w.emit(Event{Kind: EventRunResumed, RunID: runID, Workflow: run.Workflow})
 
-	// first non-completed step; completed is always a prefix in a sequential engine
 	start := len(run.Steps)
 	for i, st := range run.Steps {
 		if st.Status != store.StepStatusCompleted {
@@ -84,7 +74,6 @@ func (w *Worker) Resume(ctx context.Context, runID int64) (int64, error) {
 		}
 	}
 
-	// restore outputs of completed prefix for downstream steps
 	outputs := make([]StepOutput, 0, len(run.Steps))
 	for i := 0; i < start; i++ {
 		outputs = append(outputs, parseOutput(run.Steps[i].Output))
@@ -120,10 +109,6 @@ func (w *Worker) Resume(ctx context.Context, runID int64) (int64, error) {
 	return runID, nil
 }
 
-// ResumeAllIncomplete resumes every non-completed run (pending/running/
-// failed), e.g. on process restart. Runs that cannot be claimed or whose
-// workflow is no longer registered are collected as errors; resumable runs
-// are still processed. Returns per-run errors keyed by run id.
 func (w *Worker) ResumeAllIncomplete(ctx context.Context, limit int) (map[int64]error, error) {
 	if err := w.validate(); err != nil {
 		return nil, err
@@ -162,7 +147,6 @@ func (w *Worker) ResumeAllIncomplete(ctx context.Context, limit int) (map[int64]
 			if ctx.Err() != nil {
 				return errs, ctx.Err()
 			}
-			// already-completed / not-claimable is not a hard failure
 			if !errors.Is(err, ErrRunCompleted) {
 				errs[id] = err
 			}

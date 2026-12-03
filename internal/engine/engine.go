@@ -1,14 +1,3 @@
-// Package engine runs durable, resumable workflows against a store.
-//
-// A Workflow is an ordered list of Steps. A Worker persists every run and
-// step transition to the store, retries failing steps with exponential
-// backoff + jitter, applies per-step and per-workflow timeouts plus an
-// optional overall run deadline, recovers stale leases, and can resume
-// incomplete runs after a crash from persisted state alone.
-//
-// Steps must be idempotent: a step interrupted mid-execution (process kill,
-// timeout, cancellation) or failed retryably is re-run in full on retry and
-// on resume. Only steps recorded "completed" in the store are skipped.
 package engine
 
 import (
@@ -25,18 +14,10 @@ import (
 	"github.com/Zyrexam/Workflow-Engine/internal/store"
 )
 
-// StepFunc is a step with no explicit output. ctx carries cancellation
-// (per-step timeout, run deadline, external shutdown). Return nil on success;
-// return an error implementing Retryable() bool / see Permanent to control
-// retry classification.
 type StepFunc func(ctx context.Context) error
 
-// StepOutput is data a step can emit. It must be JSON-serializable to be
-// durable across crash recovery. Outputs are passed to later steps (see
-// StepInput) and persisted on the step row.
 type StepOutput = any
 
-// StepInput is passed to a StepFnWithOutput step.
 type StepInput struct {
 	RunID    int64        // persisted run id
 	Workflow string       // workflow name
@@ -47,13 +28,8 @@ type StepInput struct {
 	Outputs  []StepOutput // outputs of all previously completed steps, in order
 }
 
-// StepFnWithOutput is a step that emits a StepOutput for later steps.
-// Returning (nil, err) with err nil-output is fine; a non-nil error follows
-// normal retry/permanent classification. A non-JSON-serializable output is a
-// permanent error.
 type StepFnWithOutput func(ctx context.Context, in StepInput) (StepOutput, error)
 
-// Step is one named unit of work.
 type Step struct {
 	Name         string
 	Fn           StepFunc         // simple step (no output); used if FnWithOutput is nil
@@ -62,14 +38,12 @@ type Step struct {
 	MaxAttempts  int              // 0 = inherit Worker.Retry policy
 }
 
-// Workflow is an ordered list of steps.
 type Workflow struct {
 	Name    string
 	Steps   []Step
 	Timeout time.Duration // 0 = no per-workflow deadline (falls back to Worker.RunTimeout)
 }
 
-// Registry holds named workflows; safe for concurrent use.
 type Registry struct {
 	mu        sync.RWMutex
 	workflows map[string]Workflow
@@ -79,8 +53,6 @@ func NewRegistry() *Registry {
 	return &Registry{workflows: make(map[string]Workflow)}
 }
 
-// Register adds a workflow. Errors on empty name, no steps, unnamed step,
-// duplicate step name, nil step function, or duplicate workflow name.
 func (r *Registry) Register(w Workflow) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -128,7 +100,6 @@ func (r *Registry) List() []string {
 	return names
 }
 
-// Worker executes workflows against a store.
 type Worker struct {
 	Store      *store.Store
 	Reg        *Registry
@@ -180,10 +151,6 @@ func (w *Worker) emit(e Event) {
 	}
 }
 
-// Execute starts a fresh run of the named workflow and drives every step
-// through the retry policy. The run's overall deadline is
-// min(ctx deadline, RunTimeout, workflow.Timeout). Returns the persisted
-// runID even on error so callers can inspect/resume it.
 func (w *Worker) Execute(ctx context.Context, name string) (int64, error) {
 	if err := w.validate(); err != nil {
 		return 0, err
@@ -233,15 +200,8 @@ func (w *Worker) Execute(ctx context.Context, name string) (int64, error) {
 	return runID, nil
 }
 
-// runSteps drives steps in order. attemptsBase[i] is attempts already
-// recorded for steps[i]; indexBase is the absolute index of steps[0].
-// outputs seeds the outputs slice (results of already-completed steps).
-// Every attempt transition is persisted. First failure that is not retryable
-// or exhausts attempts fails the run.
 func (w *Worker) runSteps(ctx context.Context, log *slog.Logger, runID int64, workflowName string, steps []Step, attemptsBase []int, indexBase int, outputs []StepOutput) error {
 	base := w.policy()
-	// outputs accumulates outputs of completed steps; absolute index runIndex
-	// corresponds to outputs[runIndex] once filled.
 	acc := outputs
 	for i, st := range steps {
 		runIndex := indexBase + i
@@ -280,18 +240,13 @@ func (w *Worker) runSteps(ctx context.Context, log *slog.Logger, runID int64, wo
 			dur := time.Since(start)
 
 			if stepErr == nil {
-				// output must be durable for cross-step + resume use
 				raw, merr := marshalOutput(out)
 				if merr != nil {
 					return w.failStep(log, runID, workflowName, runIndex, st.Name, attempts, dur, merr)
 				}
-				if err := w.Store.SetStepProgress(runID, runIndex, store.StepStatusCompleted, attempts, ""); err != nil {
+				if err := w.Store.CompleteStep(runID, runIndex, attempts, raw); err != nil {
 					return err
 				}
-				if err := w.Store.SetStepOutput(runID, runIndex, raw); err != nil {
-					return err
-				}
-				// extend acc to hold output at absolute index runIndex
 				for len(acc) < runIndex {
 					acc = append(acc, nil)
 				}
@@ -301,7 +256,6 @@ func (w *Worker) runSteps(ctx context.Context, log *slog.Logger, runID int64, wo
 				break
 			}
 
-			// record failed attempt (still "running" while retrying; final -> failed)
 			if err := w.Store.SetStepProgress(runID, runIndex, store.StepStatusRunning, attempts, stepErr.Error()); err != nil {
 				return err
 			}
@@ -321,8 +275,6 @@ func (w *Worker) runSteps(ctx context.Context, log *slog.Logger, runID int64, wo
 }
 
 func (w *Worker) invokeStep(ctx context.Context, st Step, in StepInput) (out StepOutput, err error) {
-	// A step that panics must not crash the worker or corrupt persisted
-	// state; convert to a (retryable) error. cancel() in the caller still runs.
 	defer func() {
 		if r := recover(); r != nil {
 			out = nil
@@ -339,8 +291,6 @@ func (w *Worker) invokeStep(ctx context.Context, st Step, in StepInput) (out Ste
 }
 
 func (w *Worker) failStep(log *slog.Logger, runID int64, workflowName string, stepIndex int, stepName string, attempts int, dur time.Duration, stepErr error) error {
-	// persist failure; these writes use the store independently of ctx so a
-	// canceled run still records terminal state.
 	if err := w.Store.SetStepProgress(runID, stepIndex, store.StepStatusFailed, attempts, stepErr.Error()); err != nil {
 		return err
 	}
@@ -354,7 +304,6 @@ func (w *Worker) failStep(log *slog.Logger, runID int64, workflowName string, st
 	return fmt.Errorf("%w: step %d %q: %w", ErrStepFailed, stepIndex, stepName, stepErr)
 }
 
-// withRunTimeout applies the tightest of worker and workflow timeouts.
 func withRunTimeout(ctx context.Context, workerTimeout, workflowTimeout time.Duration) (context.Context, context.CancelFunc) {
 	runTimeout := workerTimeout
 	if workflowTimeout > 0 && (runTimeout == 0 || workflowTimeout < runTimeout) {

@@ -13,16 +13,10 @@ const (
 	maxBackoff         = 30 * time.Second
 )
 
-// RetryableError is implemented by errors a step marks as safe to retry
-// (transient network/5xx/lock). Unclassified errors default to retryable;
-// steps that fail persistently must type their error as definitely
-// non-retryable to fail fast (see Permanent). context.Canceled is never
-// retryable.
 type RetryableError interface {
 	Retryable() bool
 }
 
-// PermanentError wraps an error as non-retryable.
 type PermanentError struct{ Err error }
 
 func (e *PermanentError) Error() string {
@@ -34,7 +28,6 @@ func (e *PermanentError) Error() string {
 func (e *PermanentError) Unwrap() error   { return e.Err }
 func (e *PermanentError) Retryable() bool { return false }
 
-// Permanent marks err as non-retryable. nil -> nil.
 func Permanent(err error) error {
 	if err == nil {
 		return nil
@@ -42,10 +35,6 @@ func Permanent(err error) error {
 	return &PermanentError{Err: err}
 }
 
-// IsRetryable reports whether err should be retried. Unclassified errors
-// default to true; explicit Retryable() wins; context.Canceled is false;
-// context.DeadlineExceeded defaults true (a per-step timeout may clear on
-// retry; a parent deadline then fails on the canceled backoff).
 func IsRetryable(err error) bool {
 	if err == nil {
 		return false
@@ -60,8 +49,6 @@ func IsRetryable(err error) bool {
 	return true
 }
 
-// RetryPolicy controls retry behavior. Zero-value fields fall back to
-// defaults when used via Worker.
 type RetryPolicy struct {
 	MaxAttempts int                             // total attempts incl. first; capped at maxAttemptsCap
 	Backoff     func(attempt int) time.Duration // wait before retry N (1-based failed attempt)
@@ -78,8 +65,6 @@ func DefaultRetryPolicy() *RetryPolicy {
 	}
 }
 
-// DefaultBackoff returns full jitter drawn from [1, min(2^(attempt-1) * 1s, 30s)].
-// attempt is 1-based (first failed attempt -> base 1s).
 func DefaultBackoff(attempt int) time.Duration {
 	if attempt < 1 {
 		attempt = 1
@@ -94,8 +79,6 @@ func DefaultBackoff(attempt int) time.Duration {
 	return time.Duration(rand.Int64N(int64(base)) + 1)
 }
 
-// SleepWithContext returns ctx.Err() if the context is done before or during
-// the wait, otherwise nil.
 func SleepWithContext(ctx context.Context, d time.Duration) error {
 	if d > 0 {
 		timer := time.NewTimer(d)
@@ -135,7 +118,6 @@ func (p *RetryPolicy) withDefaults() *RetryPolicy {
 	return &filled
 }
 
-// forStep returns a copy with per-step overrides applied (Step.MaxAttempts).
 func (p *RetryPolicy) forStep(st Step) *RetryPolicy {
 	out := *p
 	if st.MaxAttempts > 0 {

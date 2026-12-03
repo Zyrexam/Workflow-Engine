@@ -41,13 +41,9 @@ func TestClaimRunForResumeAtomicConcurrent(t *testing.T) {
 	}
 }
 
-// Regression: a killed process leaves a lease set in the future and a
-// no-longer-alive owner. Immediate reclaim must work. (Crash-recovery
-// success criterion.)
 func TestClaimRunForResumeRecoversKilledProcess(t *testing.T) {
 	s := openTestStore(t)
 	id, _ := s.CreateRun("wf", []string{"a"})
-	// dead pid: spawned child already reaped, use absurd pid
 	setLease(t, s, id, "stale-token", "worker-999999999", `datetime('now','+1 hour')`, string(RunStatusRunning))
 	ok, err := s.ClaimRunForResume(id)
 	if err != nil {
@@ -68,7 +64,6 @@ func TestClaimRunForResumeRecoversExpiredLease(t *testing.T) {
 	}
 }
 
-// A lease held by a DIFFERENT, live owner blocks claiming.
 func TestClaimRunForResumeBlocksLiveOwner(t *testing.T) {
 	s := openTestStore(t)
 	id, _ := s.CreateRun("wf", []string{"a"})
@@ -136,5 +131,32 @@ func TestDeleteRun(t *testing.T) {
 	}
 	if _, err := s.GetRun(id); err == nil {
 		t.Fatal("run not deleted")
+	}
+}
+
+func TestCompleteStepAtomic(t *testing.T) {
+	s := openTestStore(t)
+	id, _ := s.CreateRun("wf", []string{"a"})
+	if err := s.SetStepProgress(id, 0, StepStatusRunning, 1, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteStep(id, 0, 2, `{"k":1}`); err != nil {
+		t.Fatal(err)
+	}
+	r, _ := s.GetRun(id)
+	if r.Steps[0].Status != StepStatusCompleted {
+		t.Fatalf("not completed: %+v", r.Steps[0])
+	}
+	if r.Steps[0].Attempts != 2 {
+		t.Fatalf("attempts=%d want 2", r.Steps[0].Attempts)
+	}
+	if r.Steps[0].Output != `{"k":1}` {
+		t.Fatalf("output=%q", r.Steps[0].Output)
+	}
+	if r.Steps[0].LastError != "" {
+		t.Fatalf("last_error=%q", r.Steps[0].LastError)
+	}
+	if r.Steps[0].FinishedAt == "" {
+		t.Fatal("finished_at not stamped")
 	}
 }
