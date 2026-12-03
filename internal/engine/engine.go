@@ -112,8 +112,9 @@ type Worker struct {
 	Log        *slog.Logger
 	Retry      *RetryPolicy  // nil = DefaultRetryPolicy()
 	RunTimeout time.Duration // 0 = no overall run deadline
-	OnEvent    func(Event)   // optional observability hook
-	Owner      string        // lease owner identity; default "worker-<pid>"
+	OnEvent    func(Event)
+	Owner      string
+	Force      bool
 }
 
 func (w *Worker) validate() error {
@@ -484,3 +485,4 @@ func WithRunTimeout(d time.Duration) WorkerOption { return func(w *Worker) { w.R
 func WithLogger(l *slog.Logger) WorkerOption      { return func(w *Worker) { w.Log = l } }
 func WithOnEvent(fn func(Event)) WorkerOption     { return func(w *Worker) { w.OnEvent = fn } }
 func WithOwner(owner string) WorkerOption         { return func(w *Worker) { w.Owner = owner } }
+func WithForce(f bool) WorkerOption               { return func(w *Worker) { w.Force = f } }

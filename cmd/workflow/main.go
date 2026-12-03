@@ -68,9 +68,7 @@ func run(argv []string) int {
 			return runCmd(ctx, out, *dbPath, *configPath, *timeout, arg)
 		})
 	case "resume":
-		err = requireArg(rest, 1, func(arg string) error {
-			return resumeCmd(ctx, out, *dbPath, *configPath, *timeout, arg)
-		})
+		err = resumeFlagCmd(ctx, out, *dbPath, *configPath, *timeout, rest)
 	case "recover", "resume-all":
 		err = recoverCmd(ctx, out, *dbPath, *configPath, *timeout, rest)
 	case "recover-failed":
@@ -91,6 +89,10 @@ func run(argv []string) int {
 		})
 	case "workflows":
 		err = workflowsCmd(out, *configPath)
+	case "health":
+		err = healthCmd(*dbPath)
+	case "schema-version":
+		err = schemaVersionCmd(out, *dbPath)
 	case "version":
 		out.line("workflow version " + Version)
 		return 0
@@ -122,7 +124,7 @@ func exitErr(err error, out output) int {
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   workflow [flags] run <workflow-name>
-  workflow [flags] resume <run-id>
+  workflow [flags] resume <run-id> [-force]
   workflow [flags] recover [-limit N]
   workflow [flags] recover-failed
   workflow [flags] dlq
@@ -132,6 +134,8 @@ func usage() {
   workflow [flags] delete <run-id>
   workflow [flags] workflows
   workflow [flags] version
+  workflow [flags] health
+  workflow [flags] schema-version
 
 flags (must precede the subcommand):
   -db path       SQLite state database (default db/state.db)
@@ -517,5 +521,78 @@ func dlqCmd(out output, dbPath string, rest []string) error {
 		fmt.Printf("dlq=%d run=%d %s step=%s(%d) attempts=%d reason=%s error=%s\n",
 			d.ID, d.RunID, d.Workflow, d.Step, d.StepIndex, d.Attempts, d.Reason, d.Error)
 	}
+	return nil
+}
+
+func healthCmd(dbPath string) error {
+	st, err := openStore(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if err := st.Ping(context.Background()); err != nil {
+		return err
+	}
+	fmt.Println("ok")
+	return nil
+}
+
+func schemaVersionCmd(out output, dbPath string) error {
+	st, err := openStore(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	versions, err := st.SchemaVersion()
+	if err != nil {
+		return err
+	}
+	if out.json {
+		b, _ := json.Marshal(versions)
+		fmt.Println(string(b))
+		return nil
+	}
+	for _, v := range versions {
+		fmt.Println(v)
+	}
+	return nil
+}
+
+func resumeFlagCmd(ctx context.Context, out output, dbPath, configPath string, timeout time.Duration, rest []string) error {
+	rfs := flag.NewFlagSet("resume", flag.ContinueOnError)
+	rfs.SetOutput(os.Stderr)
+	force := rfs.Bool("force", false, "skip workflow version and definition checks")
+	if err := rfs.Parse(rest); err != nil {
+		return errUsage
+	}
+	if rfs.NArg() != 1 {
+		return errUsage
+	}
+	runID, err := engine.ParseRunID(rfs.Arg(0))
+	if err != nil {
+		return err
+	}
+	reg, err := buildRegistry(configPath)
+	if err != nil {
+		return err
+	}
+	st, err := openStore(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	w := &engine.Worker{Store: st, Reg: reg, RunTimeout: timeout, Force: *force}
+	_, resumeErr := w.Resume(ctx, runID)
+	if resumeErr != nil && !errors.Is(resumeErr, engine.ErrRunCompleted) {
+		if r, ge := st.GetRun(runID); ge == nil {
+			out.emit(r, formatRun(r))
+		}
+		return resumeErr
+	}
+	r, err := st.GetRun(runID)
+	if err != nil {
+		return err
+	}
+	out.emit(r, formatRun(r))
 	return nil
 }
