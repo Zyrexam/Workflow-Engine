@@ -299,3 +299,23 @@ func TestPropDeadLetter(t *testing.T) {
 		return len(after) == len(before)
 	})
 }
+
+func TestPropSchemaMigrations(t *testing.T) {
+	s := openTestStore(t)
+	v1, _ := s.SchemaVersion()
+	if len(v1) == 0 {
+		t.Fatal("no schema_migrations recorded")
+	}
+	for _, v := range v1 {
+		if v == "" {
+			t.Fatal("empty version")
+		}
+	}
+	seen := map[string]bool{}
+	for _, v := range v1 {
+		if seen[v] {
+			t.Fatalf("dup version %s", v)
+		}
+		seen[v] = true
+	}
+}

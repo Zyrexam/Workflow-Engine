@@ -108,6 +108,7 @@ func Open(path string) (*Store, error) {
 
 func initSchema(db *sql.DB) error {
 	if _, err := db.Exec(`
+CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS runs (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	workflow TEXT NOT NULL,
@@ -196,11 +197,17 @@ func migrate(db *sql.DB, table string, migrations []migration) error {
 		return err
 	}
 	for _, m := range migrations {
-		if cols[m.column] {
+		version := table + "." + m.column
+		if applied(db, version) {
 			continue
 		}
-		if _, err := db.Exec(m.addDDL); err != nil {
-			return fmt.Errorf("migrate %s: add %s: %w", table, m.column, err)
+		if !cols[m.column] {
+			if _, err := db.Exec(m.addDDL); err != nil {
+				return fmt.Errorf("migrate %s: add %s: %w", table, m.column, err)
+			}
+		}
+		if err := markApplied(db, version); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -620,4 +627,31 @@ func newToken() string {
 func (s *Store) SetRunStartedAt(runID int64, ts string) error {
 	_, err := s.db.Exec(`UPDATE runs SET started_at=? WHERE id=?`, ts, runID)
 	return err
+}
+
+func applied(db *sql.DB, version string) bool {
+	var x int
+	return db.QueryRow(`SELECT 1 FROM schema_migrations WHERE version=?`, version).Scan(&x) == nil
+}
+
+func markApplied(db *sql.DB, version string) error {
+	_, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations (version) VALUES (?)`, version)
+	return err
+}
+
+func (s *Store) SchemaVersion() ([]string, error) {
+	rows, err := s.db.Query(`SELECT version FROM schema_migrations ORDER BY version`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
 }
