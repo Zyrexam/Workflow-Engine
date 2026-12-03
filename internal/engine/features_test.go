@@ -535,3 +535,30 @@ func TestCancelledVsTimedOutVsFailed(t *testing.T) {
 		t.Fatalf("timed_out: %s %s", rs, ss)
 	}
 }
+
+func TestNewWorkerOptions(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	reg.Register(Workflow{Name: "wf", Steps: []Step{{Name: "a", Fn: func(context.Context) error { return nil }}}})
+	var events []Event
+	w := NewWorker(s, reg, WithRunTimeout(time.Minute), WithRetry(&RetryPolicy{MaxAttempts: 1, Sleep: noopSleep}), WithOnEvent(func(e Event) { events = append(events, e) }), WithOwner("o"))
+	if w.RunTimeout != time.Minute || w.Retry.MaxAttempts != 1 || w.Owner != "o" { t.Fatalf("options not applied: %+v", w) }
+	if _, err := w.Execute(context.Background(), "wf"); err != nil { t.Fatal(err) }
+	if len(events) == 0 { t.Fatal("OnEvent not wired") }
+}
+
+func TestStepInputRich(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	var got StepInput
+	reg.Register(Workflow{Name: "wf", Steps: []Step{{Name: "a", FnWithOutput: func(ctx context.Context, in StepInput) (StepOutput, error) {
+		got = in
+		return nil, nil
+	}}}})
+	w := NewWorker(s, reg)
+	if _, err := w.Execute(context.Background(), "wf"); err != nil { t.Fatal(err) }
+	if got.Store != s { t.Fatal("StepInput.Store not set") }
+	if got.Log == nil { t.Fatal("StepInput.Log not set") }
+	if got.Emit == nil { t.Fatal("StepInput.Emit not set") }
+	if got.Attempt != 1 { t.Fatalf("attempt=%d", got.Attempt) }
+}

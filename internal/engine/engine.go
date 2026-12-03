@@ -19,13 +19,16 @@ type StepFunc func(ctx context.Context) error
 type StepOutput = any
 
 type StepInput struct {
-	RunID    int64        // persisted run id
-	Workflow string       // workflow name
-	StepName string       // this step's name
-	Index    int          // absolute 0-based index in the workflow
-	Attempt  int          // 1-based attempt number for this step (cumulative across resumes)
-	Previous StepOutput   // output of the immediately preceding completed step, nil if none
-	Outputs  []StepOutput // outputs of all previously completed steps, in order
+	RunID    int64
+	Workflow string
+	StepName string
+	Index    int
+	Attempt  int
+	Previous StepOutput
+	Outputs  []StepOutput
+	Store    *store.Store
+	Log      *slog.Logger
+	Emit     func(Event)
 }
 
 type StepFnWithOutput func(ctx context.Context, in StepInput) (StepOutput, error)
@@ -105,7 +108,7 @@ func (r *Registry) List() []string {
 type Worker struct {
 	Store      *store.Store
 	Reg        *Registry
-	Log        *slog.Logger  // nil = slog.Default()
+	Log        *slog.Logger
 	Retry      *RetryPolicy  // nil = DefaultRetryPolicy()
 	RunTimeout time.Duration // 0 = no overall run deadline
 	OnEvent    func(Event)   // optional observability hook
@@ -238,6 +241,9 @@ func (w *Worker) runSteps(ctx context.Context, log *slog.Logger, runID int64, wo
 				Index:    runIndex,
 				Attempt:  attempts,
 				Outputs:  append([]StepOutput(nil), acc...),
+				Store:    w.Store,
+				Log:      log,
+				Emit:     w.emit,
 			}
 			if len(acc) > 0 {
 				in.Previous = acc[len(acc)-1]
@@ -456,3 +462,19 @@ func terminalRunStatus(step store.StepStatus) store.RunStatus {
 		return store.RunStatusFailed
 	}
 }
+
+type WorkerOption func(*Worker)
+
+func NewWorker(s *store.Store, reg *Registry, opts ...WorkerOption) *Worker {
+	w := &Worker{Store: s, Reg: reg}
+	for _, opt := range opts {
+		opt(w)
+	}
+	return w
+}
+
+func WithRetry(p *RetryPolicy) WorkerOption       { return func(w *Worker) { w.Retry = p } }
+func WithRunTimeout(d time.Duration) WorkerOption { return func(w *Worker) { w.RunTimeout = d } }
+func WithLogger(l *slog.Logger) WorkerOption      { return func(w *Worker) { w.Log = l } }
+func WithOnEvent(fn func(Event)) WorkerOption     { return func(w *Worker) { w.OnEvent = fn } }
+func WithOwner(owner string) WorkerOption         { return func(w *Worker) { w.Owner = owner } }
