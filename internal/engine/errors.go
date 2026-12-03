@@ -9,5 +9,6 @@ var (
 	ErrWorkflowChanged  = errors.New("workflow changed")
 	ErrWorkflowVersion  = errors.New("workflow version mismatch")
 	ErrStepFailed       = errors.New("step failed")
+	ErrCompensation     = errors.New("compensation failed")
 	ErrBadRunID         = errors.New("invalid run id")
 )

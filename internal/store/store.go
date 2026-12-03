@@ -22,19 +22,21 @@ var ErrRunNotFound = errors.New("run not found")
 type RunStatus string
 
 const (
-	RunStatusPending   RunStatus = "pending"
-	RunStatusRunning   RunStatus = "running"
-	RunStatusCompleted RunStatus = "completed"
-	RunStatusFailed    RunStatus = "failed"
+	RunStatusPending     RunStatus = "pending"
+	RunStatusRunning     RunStatus = "running"
+	RunStatusCompleted   RunStatus = "completed"
+	RunStatusFailed      RunStatus = "failed"
+	RunStatusCompensated RunStatus = "compensated"
 )
 
 type StepStatus string
 
 const (
-	StepStatusPending   StepStatus = "pending"
-	StepStatusRunning   StepStatus = "running"
-	StepStatusCompleted StepStatus = "completed"
-	StepStatusFailed    StepStatus = "failed"
+	StepStatusPending     StepStatus = "pending"
+	StepStatusRunning     StepStatus = "running"
+	StepStatusCompleted   StepStatus = "completed"
+	StepStatusFailed      StepStatus = "failed"
+	StepStatusCompensated StepStatus = "compensated"
 )
 
 type Run struct {
@@ -432,7 +434,7 @@ func processAlive(pid int) bool {
 }
 
 func (s *Store) SetRunStatus(runID int64, status RunStatus) error {
-	terminal := status == RunStatusCompleted || status == RunStatusFailed
+	terminal := status == RunStatusCompleted || status == RunStatusFailed || status == RunStatusCompensated
 	res, err := s.db.Exec(`
 UPDATE runs SET
 	status = ?,

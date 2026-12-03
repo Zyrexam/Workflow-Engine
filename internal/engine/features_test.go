@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -441,5 +442,73 @@ func TestResumeRemainingDeadline(t *testing.T) {
 	r, _ := s.GetRun(id)
 	if r.Status != store.RunStatusFailed {
 		t.Fatalf("status=%s", r.Status)
+	}
+}
+
+func TestSagaCompensationReverseOrder(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	var compensated []string
+	var mu sync.Mutex
+	record := func(name string) StepFunc {
+		return func(ctx context.Context) error {
+			mu.Lock()
+			compensated = append(compensated, name)
+			mu.Unlock()
+			return nil
+		}
+	}
+	reg.Register(Workflow{Name: "wf", Steps: []Step{
+		{Name: "a", Fn: func(context.Context) error { return nil }, Compensate: record("a")},
+		{Name: "b", Fn: func(context.Context) error { return nil }, Compensate: record("b")},
+		{Name: "c", Fn: func(context.Context) error { return nil }, Compensate: record("c")},
+		{Name: "boom", Fn: func(context.Context) error { return errors.New("fail") }},
+	}})
+	id, err := (&Worker{Store: s, Reg: reg, Retry: &RetryPolicy{MaxAttempts: 1, Sleep: noopSleep}}).Execute(context.Background(), "wf")
+	if err == nil {
+		t.Fatal("expected failure")
+	}
+	want := []string{"c", "b", "a"}
+	if len(compensated) != 3 || compensated[0] != "c" || compensated[1] != "b" || compensated[2] != "a" {
+		t.Fatalf("compensation order=%v want %v", compensated, want)
+	}
+	r, _ := s.GetRun(id)
+	if r.Status != store.RunStatusCompensated {
+		t.Fatalf("run status=%s", r.Status)
+	}
+	for _, i := range []int{0, 1, 2} {
+		if r.Steps[i].Status != store.StepStatusCompensated {
+			t.Fatalf("step %d not compensated: %+v", i, r.Steps[i])
+		}
+	}
+	if r.Steps[3].Status != store.StepStatusFailed {
+		t.Fatalf("failed step=%s", r.Steps[3].Status)
+	}
+}
+
+func TestSagaNoCompensationStaysFailed(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	reg.Register(Workflow{Name: "wf", Steps: []Step{
+		{Name: "a", Fn: func(context.Context) error { return nil }},
+		{Name: "boom", Fn: func(context.Context) error { return errors.New("x") }},
+	}})
+	id, _ := (&Worker{Store: s, Reg: reg, Retry: &RetryPolicy{MaxAttempts: 1, Sleep: noopSleep}}).Execute(context.Background(), "wf")
+	r, _ := s.GetRun(id)
+	if r.Status != store.RunStatusFailed {
+		t.Fatalf("status=%s want failed (no compensation)", r.Status)
+	}
+}
+
+func TestSagaCompensationFailure(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	reg.Register(Workflow{Name: "wf", Steps: []Step{
+		{Name: "a", Fn: func(context.Context) error { return nil }, Compensate: func(context.Context) error { return errors.New("cant undo") }},
+		{Name: "boom", Fn: func(context.Context) error { return errors.New("x") }},
+	}})
+	_, err := (&Worker{Store: s, Reg: reg, Retry: &RetryPolicy{MaxAttempts: 1, Sleep: noopSleep}}).Execute(context.Background(), "wf")
+	if err == nil || !errors.Is(err, ErrCompensation) {
+		t.Fatalf("want ErrCompensation got %v", err)
 	}
 }

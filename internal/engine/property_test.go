@@ -8,6 +8,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/quick"
 	"time"
@@ -158,7 +159,7 @@ func TestPropErrStepFailedWrapsBoth(t *testing.T) {
 	w := &Worker{Store: s, Reg: reg, Retry: &RetryPolicy{MaxAttempts: 1, Sleep: noopSleep}}
 	checkProp(t, "failStep.doubleWrap", func(msg string) bool {
 		inner := errors.New(msg)
-		err := w.failStep(w.log(), 1, "wf", 0, "step", 1, time.Nanosecond, "test", inner)
+		err := w.failStep(context.Background(), w.log(), 1, "wf", 0, "step", 1, time.Nanosecond, "test", inner, nil)
 		return errors.Is(err, ErrStepFailed) && errors.Is(err, inner) && err.Error() != ""
 	})
 }
@@ -317,5 +318,40 @@ func TestPropRunTimeoutRemaining(t *testing.T) {
 		}
 		// tolerate small timing slack
 		return rem >= -time.Second && rem <= want+2*time.Second
+	})
+}
+
+func TestPropSagaReverseOrder(t *testing.T) {
+	checkProp(t, "saga.reverseCompensate", func(n int) bool {
+		k := n % 6
+		if k < 0 {
+			k = -k
+		}
+		s := openStore(t)
+		reg := NewRegistry()
+		var order []string
+		var mu sync.Mutex
+		steps := make([]Step, 0, k+1)
+		for i := 0; i < k; i++ {
+			name := strconv.Itoa(i)
+			steps = append(steps, Step{Name: name, Fn: func(context.Context) error { return nil }, Compensate: func(context.Context) error { mu.Lock(); order = append(order, name); mu.Unlock(); return nil }})
+		}
+		steps = append(steps, Step{Name: "fail", Fn: func(context.Context) error { return errors.New("x") }})
+		if err := reg.Register(Workflow{Name: "wf", Steps: steps}); err != nil {
+			return false
+		}
+		w := &Worker{Store: s, Reg: reg, Retry: &RetryPolicy{MaxAttempts: 1, Sleep: noopSleep}}
+		if _, err := w.Execute(context.Background(), "wf"); err == nil {
+			return false
+		}
+		if len(order) != k {
+			return false
+		}
+		for i := 0; i < k; i++ {
+			if order[i] != strconv.Itoa(k-1-i) {
+				return false
+			}
+		}
+		return true
 	})
 }

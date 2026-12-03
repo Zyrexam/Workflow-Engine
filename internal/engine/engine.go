@@ -36,6 +36,7 @@ type Step struct {
 	FnWithOutput StepFnWithOutput // optional richer step
 	Timeout      time.Duration    // 0 = no per-step deadline
 	MaxAttempts  int              // 0 = inherit Worker.Retry policy
+	Compensate   StepFunc
 }
 
 type Workflow struct {
@@ -255,7 +256,7 @@ func (w *Worker) runSteps(ctx context.Context, log *slog.Logger, runID int64, wo
 			if stepErr == nil {
 				raw, merr := marshalOutput(out)
 				if merr != nil {
-					return w.failStep(log, runID, workflowName, runIndex, st.Name, attempts, dur, store.DLQOutput, merr)
+					return w.failStep(ctx, log, runID, workflowName, runIndex, st.Name, attempts, dur, store.DLQOutput, merr, steps)
 				}
 				if err := w.Store.CompleteStep(runID, runIndex, attempts, raw); err != nil {
 					return err
@@ -280,13 +281,13 @@ func (w *Worker) runSteps(ctx context.Context, log *slog.Logger, runID int64, wo
 				} else if ctx.Err() != nil {
 					reason = store.DLQCanceled
 				}
-				return w.failStep(log, runID, workflowName, runIndex, st.Name, attempts, dur, reason, stepErr)
+				return w.failStep(ctx, log, runID, workflowName, runIndex, st.Name, attempts, dur, reason, stepErr, steps)
 			}
 			backoff := pol.Backoff(attempts)
 			log.Warn("step failed; retrying", "run", runID, "step", st.Name, "index", runIndex, "attempt", attempts, "max_attempts", pol.MaxAttempts, "backoff_ms", backoff.Milliseconds(), "error", stepErr)
 			w.emit(Event{Kind: EventStepRetry, RunID: runID, Workflow: workflowName, Step: st.Name, StepIndex: runIndex, Attempt: attempts, MaxAttempts: pol.MaxAttempts, Duration: dur, Err: stepErr, Backoff: backoff})
 			if sleepErr := pol.Sleep(ctx, backoff); sleepErr != nil {
-				return w.failStep(log, runID, workflowName, runIndex, st.Name, attempts, dur, store.DLQBackoff, fmt.Errorf("backoff canceled: %w", sleepErr))
+				return w.failStep(ctx, log, runID, workflowName, runIndex, st.Name, attempts, dur, store.DLQBackoff, fmt.Errorf("backoff canceled: %w", sleepErr), steps)
 			}
 		}
 	}
@@ -309,7 +310,7 @@ func (w *Worker) invokeStep(ctx context.Context, st Step, in StepInput) (out Ste
 	return nil, nil
 }
 
-func (w *Worker) failStep(log *slog.Logger, runID int64, workflowName string, stepIndex int, stepName string, attempts int, dur time.Duration, reason string, stepErr error) error {
+func (w *Worker) failStep(ctx context.Context, log *slog.Logger, runID int64, workflowName string, stepIndex int, stepName string, attempts int, dur time.Duration, reason string, stepErr error, steps []Step) error {
 	if err := w.Store.SetStepProgress(runID, stepIndex, store.StepStatusFailed, attempts, stepErr.Error()); err != nil {
 		return err
 	}
@@ -321,7 +322,12 @@ func (w *Worker) failStep(log *slog.Logger, runID int64, workflowName string, st
 	log.Error("step failed; run failed", "run", runID, "step", stepName, "index", stepIndex, "attempts", attempts, "duration_ms", dur.Milliseconds(), "error", stepErr)
 	w.emit(Event{Kind: EventStepFailed, RunID: runID, Workflow: workflowName, Step: stepName, StepIndex: stepIndex, Attempt: attempts, Duration: dur, Err: stepErr})
 	w.emit(Event{Kind: EventRunFailed, RunID: runID, Workflow: workflowName, Err: stepErr})
-	return fmt.Errorf("%w: step %d %q: %w", ErrStepFailed, stepIndex, stepName, stepErr)
+	compErr := w.compensate(ctx, runID, workflowName, steps, stepIndex)
+	err := fmt.Errorf("%w: step %d %q: %w", ErrStepFailed, stepIndex, stepName, stepErr)
+	if compErr != nil {
+		return errors.Join(err, compErr)
+	}
+	return err
 }
 
 func withRunTimeout(ctx context.Context, workerTimeout, workflowTimeout time.Duration) (context.Context, context.CancelFunc) {
@@ -383,4 +389,45 @@ func withRunTimeoutRemaining(ctx context.Context, workerTimeout, workflowTimeout
 		}
 	}
 	return context.WithTimeout(ctx, remaining)
+}
+
+func (w *Worker) compensate(ctx context.Context, runID int64, workflowName string, steps []Step, failedIndex int) error {
+	compCtx := context.WithoutCancel(ctx)
+	var errs []error
+	compensated := false
+	for i := failedIndex - 1; i >= 0; i-- {
+		st := steps[i]
+		if st.Compensate == nil {
+			continue
+		}
+		run, err := w.Store.GetRun(runID)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if i >= len(run.Steps) || run.Steps[i].Status != store.StepStatusCompleted {
+			continue
+		}
+		if err := st.Compensate(compCtx); err != nil {
+			errs = append(errs, fmt.Errorf("%w: step %d %q: %w", ErrCompensation, i, st.Name, err))
+			w.emit(Event{Kind: EventStepFailed, RunID: runID, Workflow: workflowName, Step: st.Name, StepIndex: i, Err: err})
+			continue
+		}
+		if err := w.Store.SetStepStatus(runID, i, store.StepStatusCompensated); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		compensated = true
+		w.emit(Event{Kind: EventStepSucceeded, RunID: runID, Workflow: workflowName, Step: st.Name, StepIndex: i})
+	}
+	if len(errs) == 0 {
+		if compensated {
+			if err := w.Store.SetRunStatus(runID, store.RunStatusCompensated); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	_ = w.Store.SetRunStatus(runID, store.RunStatusFailed)
+	return errors.Join(errs...)
 }
