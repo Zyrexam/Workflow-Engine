@@ -287,3 +287,35 @@ func TestPropWorkflowSnapshot(t *testing.T) {
 		return v["name"] == name && len(snap) > 0 && wf.Snapshot() == snap
 	})
 }
+
+func TestPropRunTimeoutRemaining(t *testing.T) {
+	checkProp(t, "withRunTimeoutRemaining", func(worker int64, workflow int64, elapsedSec int) bool {
+		w := time.Duration(worker%int64(time.Hour)) * time.Second
+		f := time.Duration(workflow%int64(time.Hour)) * time.Second
+		budget := w
+		if f > 0 && (budget == 0 || f < budget) {
+			budget = f
+		}
+		started := time.Now().UTC().Add(-time.Duration(elapsedSec%100000) * time.Second)
+		ctx, cancel := withRunTimeoutRemaining(context.Background(), w, f, started.Format("2006-01-02 15:04:05"), time.Now())
+		defer cancel()
+		if budget <= 0 {
+			_, has := ctx.Deadline()
+			return !has
+		}
+		dl, has := ctx.Deadline()
+		if !has {
+			return false
+		}
+		rem := time.Until(dl)
+		want := budget - time.Duration(elapsedSec%100000)*time.Second
+		if want < 0 {
+			want = 0
+		}
+		if elapsedSec < 0 {
+			want = budget
+		}
+		// tolerate small timing slack
+		return rem >= -time.Second && rem <= want+2*time.Second
+	})
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/Zyrexam/Workflow-Engine/internal/store"
 )
@@ -50,7 +51,7 @@ func (w *Worker) Resume(ctx context.Context, runID int64) (int64, error) {
 		}
 	}
 
-	ctx, cancelRun := withRunTimeout(ctx, w.RunTimeout, wf.Timeout)
+	ctx, cancelRun := withRunTimeoutRemaining(ctx, w.RunTimeout, wf.Timeout, run.StartedAt, time.Now())
 	defer cancelRun()
 
 	log.Info("resume started", "run", runID, "workflow", run.Workflow, "run_status", run.Status)

@@ -423,3 +423,23 @@ func TestWorkflowSnapshotReplayMismatch(t *testing.T) {
 		t.Fatalf("want ErrWorkflowChanged got %v", err)
 	}
 }
+
+func TestResumeRemainingDeadline(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	reg.Register(Workflow{Name: "wf", Steps: []Step{{Name: "a", Fn: func(ctx context.Context) error { return nil }}}})
+	id, _ := s.CreateRun("wf", []string{"a"}, "", "")
+	s.SetRunStatus(id, store.RunStatusRunning)
+	old := time.Now().UTC().Add(-time.Hour).Format("2006-01-02 15:04:05")
+	if err := s.SetRunStartedAt(id, old); err != nil {
+		t.Fatal(err)
+	}
+	_, err := (&Worker{Store: s, Reg: reg, RunTimeout: time.Second}).Resume(context.Background(), id)
+	if err == nil {
+		t.Fatal("expected deadline failure")
+	}
+	r, _ := s.GetRun(id)
+	if r.Status != store.RunStatusFailed {
+		t.Fatalf("status=%s", r.Status)
+	}
+}

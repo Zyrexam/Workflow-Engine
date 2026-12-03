@@ -244,8 +244,13 @@ func (w *Worker) runSteps(ctx context.Context, log *slog.Logger, runID int64, wo
 
 			start := time.Now()
 			out, stepErr := w.invokeStep(stepCtx, st, in)
-			cancel() // release per-step timer promptly (not deferred in a loop)
+			cancel()
 			dur := time.Since(start)
+			if stepErr == nil {
+				if err := ctx.Err(); err != nil {
+					stepErr = err
+				}
+			}
 
 			if stepErr == nil {
 				raw, merr := marshalOutput(out)
@@ -358,4 +363,24 @@ func (w Workflow) Snapshot() string {
 	}
 	b, _ := json.Marshal(snap)
 	return string(b)
+}
+
+func withRunTimeoutRemaining(ctx context.Context, workerTimeout, workflowTimeout time.Duration, startedAt string, now time.Time) (context.Context, context.CancelFunc) {
+	budget := workerTimeout
+	if workflowTimeout > 0 && (budget == 0 || workflowTimeout < budget) {
+		budget = workflowTimeout
+	}
+	if budget <= 0 {
+		return ctx, func() {}
+	}
+	remaining := budget
+	if started, err := time.Parse("2006-01-02 15:04:05", startedAt); err == nil {
+		if elapsed := now.UTC().Sub(started.UTC()); elapsed > 0 {
+			remaining = budget - elapsed
+		}
+		if remaining < 0 {
+			remaining = 0
+		}
+	}
+	return context.WithTimeout(ctx, remaining)
 }

@@ -607,3 +607,8 @@ func newToken() string {
 	}
 	return hex.EncodeToString(b[:])
 }
+
+func (s *Store) SetRunStartedAt(runID int64, ts string) error {
+	_, err := s.db.Exec(`UPDATE runs SET started_at=? WHERE id=?`, ts, runID)
+	return err
+}
