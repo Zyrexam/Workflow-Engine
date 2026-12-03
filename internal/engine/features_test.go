@@ -316,3 +316,29 @@ func TestStepPanicRecovered(t *testing.T) {
 		t.Fatalf("last_error=%q", r.Steps[0].LastError)
 	}
 }
+
+func TestEventsPersisted(t *testing.T) {
+	s := openStore(t)
+	reg := NewRegistry()
+	reg.Register(Workflow{Name: "e", Steps: []Step{
+		{Name: "a", Fn: func(ctx context.Context) error { return nil }},
+		{Name: "b", Fn: func(ctx context.Context) error { return nil }},
+	}})
+	id, err := (&Worker{Store: s, Reg: reg}).Execute(context.Background(), "e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs, err := s.ListEvents(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := map[string]bool{}
+	for _, e := range evs {
+		kinds[e.Kind] = true
+	}
+	for _, want := range []string{"run.started", "step.started", "step.succeeded", "run.completed"} {
+		if !kinds[want] {
+			t.Fatalf("missing persisted event %s; got %v", want, kinds)
+		}
+	}
+}

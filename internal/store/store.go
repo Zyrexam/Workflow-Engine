@@ -123,6 +123,14 @@ CREATE TABLE IF NOT EXISTS steps (
 	started_at DATETIME,
 	finished_at DATETIME
 );
+CREATE TABLE IF NOT EXISTS events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+	kind TEXT NOT NULL, workflow TEXT, step TEXT, step_index INTEGER,
+	attempt INTEGER, max_attempts INTEGER, duration_ns INTEGER, backoff_ns INTEGER, error TEXT,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
 `); err != nil {
 		return fmt.Errorf("init schema: %w", err)
 	}

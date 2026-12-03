@@ -77,6 +77,8 @@ func run(argv []string) int {
 		err = requireArg(rest, 1, func(arg string) error {
 			return statusCmd(out, *dbPath, arg)
 		})
+	case "events":
+		err = requireArg(rest, 1, func(arg string) error { return eventsCmd(out, *dbPath, arg) })
 	case "list":
 		err = listCmd(out, *dbPath, rest)
 	case "delete", "rm":
@@ -119,6 +121,7 @@ func usage() {
   workflow [flags] resume <run-id>
   workflow [flags] recover [-limit N]
   workflow [flags] status <run-id>
+  workflow [flags] events <run-id>
   workflow [flags] list [-status S] [-limit N] [-offset N]
   workflow [flags] delete <run-id>
   workflow [flags] workflows
@@ -418,4 +421,39 @@ func formatRun(r store.Run) string {
 		}
 	}
 	return b.String()
+}
+
+func eventsCmd(out output, dbPath, runIDArg string) error {
+	runID, err := engine.ParseRunID(runIDArg)
+	if err != nil {
+		return err
+	}
+	st, err := openStore(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	evs, err := st.ListEvents(runID)
+	if err != nil {
+		return err
+	}
+	if out.json {
+		b, _ := json.Marshal(evs)
+		fmt.Println(string(b))
+		return nil
+	}
+	for _, e := range evs {
+		line := fmt.Sprintf("%-18s run=%d", e.Kind, e.RunID)
+		if e.Step != "" {
+			line += " step=" + e.Step
+		}
+		if e.Attempt > 0 {
+			line += fmt.Sprintf(" attempt=%d", e.Attempt)
+		}
+		if e.Error != "" {
+			line += " error=" + e.Error
+		}
+		fmt.Println(line)
+	}
+	return nil
 }

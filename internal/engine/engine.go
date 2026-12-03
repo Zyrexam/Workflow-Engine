@@ -146,6 +146,13 @@ func (w *Worker) emit(e Event) {
 	if e.Time.IsZero() {
 		e.Time = time.Now()
 	}
+	if w.Store != nil {
+		errStr := e.ErrString
+		if e.Err != nil {
+			errStr = e.Err.Error()
+		}
+		_ = w.Store.RecordEvent(e.RunID, string(e.Kind), e.Workflow, e.Step, e.StepIndex, e.Attempt, e.MaxAttempts, e.Duration.Nanoseconds(), e.Backoff.Nanoseconds(), errStr)
+	}
 	if w.OnEvent != nil {
 		w.OnEvent(e)
 	}
