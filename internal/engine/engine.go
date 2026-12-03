@@ -26,7 +26,7 @@ type StepInput struct {
 	Attempt  int
 	Previous StepOutput
 	Outputs  []StepOutput
-	Store    *store.Store
+	Store    RunStore
 	Log      *slog.Logger
 	Emit     func(Event)
 }
@@ -107,7 +107,7 @@ func (r *Registry) List() []string {
 }
 
 type Worker struct {
-	Store      *store.Store
+	Store      RunStore
 	Reg        *Registry
 	Log        *slog.Logger
 	Retry      *RetryPolicy  // nil = DefaultRetryPolicy()

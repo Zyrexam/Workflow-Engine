@@ -623,3 +623,5 @@ func TestOutputSchemaValidPasses(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+var _ RunStore = (*store.Store)(nil)
