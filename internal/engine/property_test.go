@@ -159,9 +159,58 @@ func TestPropErrStepFailedWrapsBoth(t *testing.T) {
 	w := &Worker{Store: s, Reg: reg, Retry: &RetryPolicy{MaxAttempts: 1, Sleep: noopSleep}}
 	checkProp(t, "failStep.doubleWrap", func(msg string) bool {
 		inner := errors.New(msg)
-		err := w.failStep(context.Background(), w.log(), 1, "wf", 0, "step", 1, time.Nanosecond, "test", inner, nil)
+		err := w.failStep(context.Background(), w.log(), 1, "wf", 0, "step", 1, time.Nanosecond, "test", inner, nil, "")
 		return errors.Is(err, ErrStepFailed) && errors.Is(err, inner) && err.Error() != ""
 	})
+}
+
+func TestFailStepPersistsRunErrorBeforeLeaseIsReleased(t *testing.T) {
+	s := openStore(t)
+	id, err := s.CreateRun("wf", []string{"step"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, ok, err := s.AcquireLease(id, "worker-test")
+	if err != nil || !ok {
+		t.Fatalf("acquire lease: ok=%v err=%v", ok, err)
+	}
+	w := &Worker{Store: s, Retry: &RetryPolicy{MaxAttempts: 1, Sleep: noopSleep}}
+	err = w.failStep(context.Background(), w.log(), id, "wf", 0, "step", 1, time.Nanosecond, store.DLQExhausted, errors.New("boom"), nil, token)
+	if !errors.Is(err, ErrStepFailed) {
+		t.Fatalf("failStep error = %v", err)
+	}
+	run, err := s.GetRun(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.LastError != `step 0 "step": boom` {
+		t.Fatalf("last_error=%q", run.LastError)
+	}
+}
+
+func TestHeartbeatCancelsWhenLeaseIsLost(t *testing.T) {
+	s := openStore(t)
+	id, err := s.CreateRun("wf", []string{"step"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, ok, err := s.AcquireLease(id, "worker-test")
+	if err != nil || !ok {
+		t.Fatalf("acquire lease: ok=%v err=%v", ok, err)
+	}
+	if err := s.ReleaseLease(id, token); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := &Worker{Store: s, heartbeatInterval: 10 * time.Millisecond}
+	stop := w.startLeaseHeartbeat(ctx, id, token, cancel)
+	defer stop()
+	select {
+	case <-ctx.Done():
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("heartbeat did not cancel context after lease loss")
+	}
 }
 
 func TestPropPanicRecovered(t *testing.T) {

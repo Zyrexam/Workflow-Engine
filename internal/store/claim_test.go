@@ -205,3 +205,67 @@ func TestClaimRunForResumeCrossStoreConcurrent(t *testing.T) {
 		t.Fatalf("cross-store wins=%d want 1", wins.Load())
 	}
 }
+
+func TestResumeStyleOwnerAndToken(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.db")
+	s1, _ := Open(path)
+	defer s1.Close()
+	s2, _ := Open(path)
+	defer s2.Close()
+	id, _ := s1.CreateRun("wf", []string{"a"})
+	pid := os.Getpid()
+	ownerA := fmt.Sprintf("worker-%d", pid)
+	tokA := fmt.Sprintf("resume-%d-%s-a", id, ownerA)
+	tokB := fmt.Sprintf("resume-%d-%s-b", id, ownerA)
+	var wins atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if ok, _ := s1.ClaimRunForResume(id, ownerA, tokA); ok {
+			wins.Add(1)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if ok, _ := s2.ClaimRunForResume(id, ownerA, tokB); ok {
+			wins.Add(1)
+		}
+	}()
+	wg.Wait()
+	if wins.Load() != 1 {
+		t.Fatalf("wins=%d want 1", wins.Load())
+	}
+	// winner can release with its token; loser token is not stored
+	_ = s1.ReleaseLease(id, tokA)
+	_ = s1.ReleaseLease(id, tokB)
+}
+
+func TestStaleLeaseCannotWriteStepOrRun(t *testing.T) {
+	s := openTestStore(t)
+	id, err := s.CreateRun("wf", []string{"a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, ok, err := s.AcquireLease(id, "worker-live")
+	if err != nil || !ok {
+		t.Fatalf("acquire lease: ok=%v err=%v", ok, err)
+	}
+
+	if err := s.SetStepProgress(id, 0, StepStatusRunning, 1, "", "different-token"); err == nil {
+		t.Fatal("stale step progress was accepted")
+	}
+	if err := s.CompleteStep(id, 0, 1, `{"x":1}`, "different-token"); err == nil {
+		t.Fatal("stale step completion was accepted")
+	}
+	if err := s.SetRunStatus(id, RunStatusCompleted, "different-token"); err == nil {
+		t.Fatal("stale run completion was accepted")
+	}
+
+	if err := s.SetStepProgress(id, 0, StepStatusRunning, 1, "", token); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteStep(id, 0, 1, `{"x":1}`, token); err != nil {
+		t.Fatal(err)
+	}
+}

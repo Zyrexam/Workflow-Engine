@@ -107,14 +107,16 @@ func (r *Registry) List() []string {
 }
 
 type Worker struct {
-	Store      RunStore
-	Reg        *Registry
-	Log        *slog.Logger
-	Retry      *RetryPolicy  // nil = DefaultRetryPolicy()
-	RunTimeout time.Duration // 0 = no overall run deadline
-	OnEvent    func(Event)
-	Owner      string
-	Force      bool
+	Store              RunStore
+	Reg                *Registry
+	Log                *slog.Logger
+	Retry              *RetryPolicy  // nil = DefaultRetryPolicy()
+	RunTimeout         time.Duration // 0 = no overall run deadline
+	OnEvent            func(Event)
+	Owner              string
+	Force              bool
+	heartbeatInterval  time.Duration
+	heartbeatMaxErrors int
 }
 
 func (w *Worker) validate() error {
@@ -147,6 +149,49 @@ func (w *Worker) owner() string {
 		return w.Owner
 	}
 	return fmt.Sprintf("worker-%d", os.Getpid())
+}
+
+func (w *Worker) startLeaseHeartbeat(ctx context.Context, runID int64, token string, cancel context.CancelFunc) func() {
+	done := make(chan struct{})
+	interval := w.heartbeatInterval
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	maxErrors := w.heartbeatMaxErrors
+	if maxErrors <= 0 {
+		maxErrors = 3
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		consecutiveErrors := 0
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-done:
+				return
+			case <-ticker.C:
+				renewed, err := w.Store.RenewLease(runID, token, 30)
+				if err != nil {
+					consecutiveErrors++
+					w.log().Error("lease renewal failed", "run", runID, "error", err)
+					if consecutiveErrors >= maxErrors {
+						cancel()
+					}
+				} else if !renewed {
+					w.log().Warn("lease no longer owned", "run", runID)
+					cancel()
+				} else {
+					consecutiveErrors = 0
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() { close(done) })
+	}
 }
 
 func (w *Worker) emit(e Event) {
@@ -196,17 +241,21 @@ func (w *Worker) Execute(ctx context.Context, name string) (int64, error) {
 		return runID, fmt.Errorf("%w: could not acquire run lease for run %d", ErrRunNotResumable, runID)
 	}
 	defer w.Store.ReleaseLease(runID, token)
+	ctx, cancelLease := context.WithCancel(ctx)
+	defer cancelLease()
+	stopHeartbeat := w.startLeaseHeartbeat(ctx, runID, token, cancelLease)
+	defer stopHeartbeat()
 
-	if err := w.Store.SetRunStatus(runID, store.RunStatusRunning); err != nil {
+	if err := w.Store.SetRunStatus(runID, store.RunStatusRunning, token); err != nil {
 		return runID, err
 	}
 	log.Info("run started", "run", runID, "workflow", name, "steps", len(wf.Steps))
 	w.emit(Event{Kind: EventRunStarted, RunID: runID, Workflow: name})
 
-	if err := w.runSteps(ctx, log, runID, name, wf.Steps, make([]int, len(wf.Steps)), 0, nil); err != nil {
+	if err := w.runSteps(ctx, log, runID, name, wf.Steps, make([]int, len(wf.Steps)), 0, nil, token); err != nil {
 		return runID, err
 	}
-	if err := w.Store.SetRunStatus(runID, store.RunStatusCompleted); err != nil {
+	if err := w.Store.SetRunStatus(runID, store.RunStatusCompleted, token); err != nil {
 		return runID, err
 	}
 	log.Info("run completed", "run", runID, "workflow", name)
@@ -214,7 +263,7 @@ func (w *Worker) Execute(ctx context.Context, name string) (int64, error) {
 	return runID, nil
 }
 
-func (w *Worker) runSteps(ctx context.Context, log *slog.Logger, runID int64, workflowName string, steps []Step, attemptsBase []int, indexBase int, outputs []StepOutput) error {
+func (w *Worker) runSteps(ctx context.Context, log *slog.Logger, runID int64, workflowName string, steps []Step, attemptsBase []int, indexBase int, outputs []StepOutput, leaseToken string) error {
 	base := w.policy()
 	acc := outputs
 	for i, st := range steps {
@@ -224,7 +273,7 @@ func (w *Worker) runSteps(ctx context.Context, log *slog.Logger, runID int64, wo
 
 		for {
 			attempts++
-			if err := w.Store.SetStepProgress(runID, runIndex, store.StepStatusRunning, attempts, ""); err != nil {
+			if err := w.Store.SetStepProgress(runID, runIndex, store.StepStatusRunning, attempts, "", leaseToken); err != nil {
 				return err
 			}
 			log.Info("step started", "run", runID, "step", st.Name, "index", runIndex, "attempt", attempts, "max_attempts", pol.MaxAttempts)
@@ -264,14 +313,14 @@ func (w *Worker) runSteps(ctx context.Context, log *slog.Logger, runID int64, wo
 			if stepErr == nil {
 				raw, merr := marshalOutput(out)
 				if merr != nil {
-					return w.failStep(ctx, log, runID, workflowName, runIndex, st.Name, attempts, dur, store.DLQOutput, merr, steps)
+					return w.failStep(ctx, log, runID, workflowName, runIndex, st.Name, attempts, dur, store.DLQOutput, merr, steps, leaseToken)
 				}
 				if st.OutputSchema != nil {
 					if serr := st.OutputSchema(out); serr != nil {
-						return w.failStep(ctx, log, runID, workflowName, runIndex, st.Name, attempts, dur, store.DLQOutput, Permanent(fmt.Errorf("output schema validation failed: %w", serr)), steps)
+						return w.failStep(ctx, log, runID, workflowName, runIndex, st.Name, attempts, dur, store.DLQOutput, Permanent(fmt.Errorf("output schema validation failed: %w", serr)), steps, leaseToken)
 					}
 				}
-				if err := w.Store.CompleteStep(runID, runIndex, attempts, raw); err != nil {
+				if err := w.Store.CompleteStep(runID, runIndex, attempts, raw, leaseToken); err != nil {
 					return err
 				}
 				for len(acc) < runIndex {
@@ -283,7 +332,7 @@ func (w *Worker) runSteps(ctx context.Context, log *slog.Logger, runID int64, wo
 				break
 			}
 
-			if err := w.Store.SetStepProgress(runID, runIndex, store.StepStatusRunning, attempts, stepErr.Error()); err != nil {
+			if err := w.Store.SetStepProgress(runID, runIndex, store.StepStatusRunning, attempts, stepErr.Error(), leaseToken); err != nil {
 				return err
 			}
 			retryable := pol.IsRetryable(stepErr)
@@ -294,13 +343,13 @@ func (w *Worker) runSteps(ctx context.Context, log *slog.Logger, runID int64, wo
 				} else if ctx.Err() != nil {
 					reason = store.DLQCanceled
 				}
-				return w.failStep(ctx, log, runID, workflowName, runIndex, st.Name, attempts, dur, reason, stepErr, steps)
+				return w.failStep(ctx, log, runID, workflowName, runIndex, st.Name, attempts, dur, reason, stepErr, steps, leaseToken)
 			}
 			backoff := pol.Backoff(attempts)
 			log.Warn("step failed; retrying", "run", runID, "step", st.Name, "index", runIndex, "attempt", attempts, "max_attempts", pol.MaxAttempts, "backoff_ms", backoff.Milliseconds(), "error", stepErr)
 			w.emit(Event{Kind: EventStepRetry, RunID: runID, Workflow: workflowName, Step: st.Name, StepIndex: runIndex, Attempt: attempts, MaxAttempts: pol.MaxAttempts, Duration: dur, Err: stepErr, Backoff: backoff})
 			if sleepErr := pol.Sleep(ctx, backoff); sleepErr != nil {
-				return w.failStep(ctx, log, runID, workflowName, runIndex, st.Name, attempts, dur, store.DLQBackoff, fmt.Errorf("backoff canceled: %w", sleepErr), steps)
+				return w.failStep(ctx, log, runID, workflowName, runIndex, st.Name, attempts, dur, store.DLQBackoff, fmt.Errorf("backoff canceled: %w", sleepErr), steps, leaseToken)
 			}
 		}
 	}
@@ -323,18 +372,18 @@ func (w *Worker) invokeStep(ctx context.Context, st Step, in StepInput) (out Ste
 	return nil, nil
 }
 
-func (w *Worker) failStep(ctx context.Context, log *slog.Logger, runID int64, workflowName string, stepIndex int, stepName string, attempts int, dur time.Duration, reason string, stepErr error, steps []Step) error {
+func (w *Worker) failStep(ctx context.Context, log *slog.Logger, runID int64, workflowName string, stepIndex int, stepName string, attempts int, dur time.Duration, reason string, stepErr error, steps []Step, leaseToken string) error {
 	stepSt := terminalStepStatus(ctx, stepErr)
-	if err := w.Store.SetStepProgress(runID, stepIndex, store.StepStatusFailed, attempts, stepErr.Error()); err != nil {
+	if err := w.Store.SetStepProgress(runID, stepIndex, store.StepStatusFailed, attempts, stepErr.Error(), leaseToken); err != nil {
 		return err
 	}
-	if err := w.Store.SetStepStatus(runID, stepIndex, stepSt); err != nil {
+	if err := w.Store.SetStepStatus(runID, stepIndex, stepSt, leaseToken); err != nil {
 		return err
 	}
-	if err := w.Store.SetRunStatus(runID, terminalRunStatus(stepSt)); err != nil {
+	_ = w.Store.SetRunError(runID, fmt.Sprintf("step %d %q: %s", stepIndex, stepName, stepErr.Error()), leaseToken)
+	if err := w.Store.SetRunStatus(runID, terminalRunStatus(stepSt), leaseToken); err != nil {
 		return err
 	}
-	_ = w.Store.SetRunError(runID, fmt.Sprintf("step %d %q: %s", stepIndex, stepName, stepErr.Error()))
 	_ = w.Store.RecordDeadLetter(runID, workflowName, stepName, stepIndex, attempts, reason, stepErr.Error())
 	log.Error("step failed; run failed", "run", runID, "step", stepName, "index", stepIndex, "attempts", attempts, "duration_ms", dur.Milliseconds(), "error", stepErr)
 	w.emit(Event{Kind: EventStepFailed, RunID: runID, Workflow: workflowName, Step: stepName, StepIndex: stepIndex, Attempt: attempts, Duration: dur, Err: stepErr})

@@ -11,13 +11,13 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
 
 var ErrRunNotFound = errors.New("run not found")
+var ErrStaleLease = errors.New("stale lease")
 
 type RunStatus string
 
@@ -429,27 +429,9 @@ func ownerAlive(owner string) bool {
 	return processAlive(pid)
 }
 
-func processAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	p, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	if err := p.Signal(syscall.Signal(0)); err == nil {
-		return true
-	} else if errors.Is(err, os.ErrProcessDone) {
-		return false
-	} else if err == syscall.EPERM {
-		return true
-	}
-	return false
-}
-
-func (s *Store) SetRunStatus(runID int64, status RunStatus) error {
+func (s *Store) SetRunStatus(runID int64, status RunStatus, tokens ...string) error {
 	terminal := status == RunStatusCompleted || status == RunStatusFailed || status == RunStatusCompensated || status == RunStatusCancelled || status == RunStatusTimedOut
-	res, err := s.db.Exec(`
+	query := `
 UPDATE runs SET
 	status = ?,
 	updated_at = CURRENT_TIMESTAMP,
@@ -459,7 +441,8 @@ UPDATE runs SET
 	lease_owner = CASE WHEN ? THEN NULL ELSE lease_owner END,
 	lease_expires_at = CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE lease_expires_at END,
 	last_error = CASE WHEN ? THEN last_error ELSE NULL END
-WHERE id = ?`,
+WHERE id = ?`
+	args := []any{
 		status,
 		string(status), string(RunStatusRunning),
 		terminal,
@@ -467,66 +450,102 @@ WHERE id = ?`,
 		terminal,
 		terminal,
 		status == RunStatusFailed,
-		runID)
+		runID,
+	}
+	if len(tokens) > 0 && tokens[0] != "" {
+		query += " AND lease_token = ?"
+		args = append(args, tokens[0])
+	}
+	res, err := s.db.Exec(query, args...)
 	if err != nil {
 		return fmt.Errorf("set run status: %w", err)
 	}
 	return requireRow("run", runID, res)
 }
 
-func (s *Store) SetRunError(runID int64, msg string) error {
-	res, err := s.db.Exec(`UPDATE runs SET last_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, msg, runID)
+func (s *Store) SetRunError(runID int64, msg string, tokens ...string) error {
+	query := `UPDATE runs SET last_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+	args := []any{msg, runID}
+	if len(tokens) > 0 && tokens[0] != "" {
+		query += " AND lease_token = ?"
+		args = append(args, tokens[0])
+	}
+	res, err := s.db.Exec(query, args...)
 	if err != nil {
 		return fmt.Errorf("set run error: %w", err)
 	}
 	return requireRow("run", runID, res)
 }
 
-func (s *Store) SetStepStatus(runID int64, stepIndex int, status StepStatus) error {
-	res, err := s.db.Exec(`UPDATE steps SET status = ? WHERE run_id = ? AND idx = ?`, status, runID, stepIndex)
+func (s *Store) SetStepStatus(runID int64, stepIndex int, status StepStatus, tokens ...string) error {
+	query := `UPDATE steps SET status = ? WHERE run_id = ? AND idx = ?`
+	args := []any{status, runID, stepIndex}
+	if len(tokens) > 0 && tokens[0] != "" {
+		query += ` AND EXISTS (SELECT 1 FROM runs WHERE runs.id = steps.run_id AND runs.lease_token = ?)`
+		args = append(args, tokens[0])
+	}
+	res, err := s.db.Exec(query, args...)
 	if err != nil {
 		return fmt.Errorf("set step status: %w", err)
 	}
 	return requireRow("step", stepIndex, res)
 }
 
-func (s *Store) SetStepProgress(runID int64, stepIndex int, status StepStatus, attempts int, lastError string) error {
-	res, err := s.db.Exec(`
+func (s *Store) SetStepProgress(runID int64, stepIndex int, status StepStatus, attempts int, lastError string, tokens ...string) error {
+	query := `
 UPDATE steps SET
 	status = ?,
 	attempts = MAX(attempts, ?),
 	last_error = ?,
 	started_at = CASE WHEN ? = ? THEN COALESCE(started_at, CURRENT_TIMESTAMP) ELSE started_at END,
 	finished_at = CASE WHEN ? IN (?, ?, ?, ?, ?, ?) THEN CURRENT_TIMESTAMP WHEN ? IN (?, ?, ?) THEN NULL ELSE finished_at END
-WHERE run_id = ? AND idx = ?`,
+WHERE run_id = ? AND idx = ?`
+	args := []any{
 		status, attempts, lastError,
 		string(status), string(StepStatusRunning),
 		string(status), string(StepStatusCompleted), string(StepStatusFailed), string(StepStatusCancelled), string(StepStatusTimedOut), string(StepStatusCompensated), string(StepStatusSkipped),
 		string(status), string(StepStatusPending), string(StepStatusRunning), string(StepStatusWaiting),
-		runID, stepIndex)
+		runID, stepIndex,
+	}
+	if len(tokens) > 0 && tokens[0] != "" {
+		query += ` AND EXISTS (SELECT 1 FROM runs WHERE runs.id = steps.run_id AND runs.lease_token = ?)`
+		args = append(args, tokens[0])
+	}
+	res, err := s.db.Exec(query, args...)
 	if err != nil {
 		return fmt.Errorf("set step progress: %w", err)
 	}
 	if err := requireRow("step", stepIndex, res); err != nil {
 		return err
 	}
-	_, _ = s.db.Exec(`UPDATE runs SET lease_expires_at = datetime('now','+30 seconds'), updated_at = CURRENT_TIMESTAMP WHERE id = ? AND lease_token IS NOT NULL`, runID)
+	if len(tokens) > 0 && tokens[0] != "" {
+		_, err := s.db.Exec(`UPDATE runs SET lease_expires_at = datetime('now','+30 seconds'), updated_at = CURRENT_TIMESTAMP WHERE id = ? AND lease_token = ?`, runID, tokens[0])
+		if err != nil {
+			return fmt.Errorf("renew step lease: %w", err)
+		}
+	}
 	return nil
 }
 
-func (s *Store) SetStepOutput(runID int64, stepIndex int, output string) error {
+func (s *Store) SetStepOutput(runID int64, stepIndex int, output string, tokens ...string) error {
 	var v any
 	if output != "" {
 		v = output
 	}
-	res, err := s.db.Exec(`UPDATE steps SET output = ? WHERE run_id = ? AND idx = ?`, v, runID, stepIndex)
+	query := `UPDATE steps SET output = ? WHERE run_id = ? AND idx = ?`
+	args := []any{v, runID, stepIndex}
+	if len(tokens) > 0 && tokens[0] != "" {
+		query += ` AND EXISTS (SELECT 1 FROM runs WHERE runs.id = steps.run_id AND runs.lease_token = ?)`
+		args = append(args, tokens[0])
+	}
+	res, err := s.db.Exec(query, args...)
 	if err != nil {
 		return fmt.Errorf("set step output: %w", err)
 	}
 	return requireRow("step", stepIndex, res)
 }
 
-func (s *Store) CompleteStep(runID int64, stepIndex int, attempts int, output string) error {
+func (s *Store) CompleteStep(runID int64, stepIndex int, attempts int, output string, tokens ...string) error {
 	var v any
 	if output != "" {
 		v = output
@@ -536,15 +555,32 @@ func (s *Store) CompleteStep(runID int64, stepIndex int, attempts int, output st
 		return fmt.Errorf("complete step: %w", err)
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`UPDATE steps SET status=?, attempts=MAX(attempts,?), last_error='', output=?, started_at=COALESCE(started_at,CURRENT_TIMESTAMP), finished_at=CURRENT_TIMESTAMP WHERE run_id=? AND idx=?`,
-		StepStatusCompleted, attempts, v, runID, stepIndex)
+	query := `UPDATE steps SET status=?, attempts=MAX(attempts,?), last_error='', output=?, started_at=COALESCE(started_at,CURRENT_TIMESTAMP), finished_at=CURRENT_TIMESTAMP WHERE run_id=? AND idx=?`
+	args := []any{StepStatusCompleted, attempts, v, runID, stepIndex}
+	if len(tokens) > 0 && tokens[0] != "" {
+		query += ` AND EXISTS (SELECT 1 FROM runs WHERE runs.id = steps.run_id AND runs.lease_token = ?)`
+		args = append(args, tokens[0])
+	}
+	res, err := tx.Exec(query, args...)
 	if err != nil {
 		return fmt.Errorf("complete step: %w", err)
 	}
 	if err := requireRow("step", stepIndex, res); err != nil {
 		return err
 	}
-	_, _ = tx.Exec(`UPDATE runs SET lease_expires_at=datetime('now','+30 seconds'), updated_at=CURRENT_TIMESTAMP WHERE id=? AND lease_token IS NOT NULL`, runID)
+	if len(tokens) > 0 && tokens[0] != "" {
+		renewed, err := tx.Exec(`UPDATE runs SET lease_expires_at=datetime('now','+30 seconds'), updated_at=CURRENT_TIMESTAMP WHERE id=? AND lease_token=?`, runID, tokens[0])
+		if err != nil {
+			return fmt.Errorf("renew complete-step lease: %w", err)
+		}
+		n, err := renewed.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return fmt.Errorf("%w: run %d", ErrStaleLease, runID)
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("complete step: commit: %w", err)
 	}

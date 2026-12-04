@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -55,8 +57,8 @@ func (w *Worker) Resume(ctx context.Context, runID int64) (int64, error) {
 	defer cancelRun()
 
 	log.Info("resume started", "run", runID, "workflow", run.Workflow, "run_status", run.Status)
-	token := fmt.Sprintf("resume-%d-%s", runID, w.owner())
-	claimed, err := w.Store.ClaimRunForResume(runID, token)
+	token := fmt.Sprintf("resume-%d-%s-%s", runID, w.owner(), claimToken())
+	claimed, err := w.Store.ClaimRunForResume(runID, w.owner(), token)
 	if err != nil {
 		return runID, err
 	}
@@ -71,6 +73,10 @@ func (w *Worker) Resume(ctx context.Context, runID int64) (int64, error) {
 		return runID, fmt.Errorf("%w: run %d not claimed (status %q)", ErrRunNotResumable, runID, fresh.Status)
 	}
 	defer w.Store.ReleaseLease(runID, token)
+	ctx, cancelLease := context.WithCancel(ctx)
+	defer cancelLease()
+	stopHeartbeat := w.startLeaseHeartbeat(ctx, runID, token, cancelLease)
+	defer stopHeartbeat()
 	w.emit(Event{Kind: EventRunResumed, RunID: runID, Workflow: run.Workflow})
 
 	start := len(run.Steps)
@@ -87,7 +93,7 @@ func (w *Worker) Resume(ctx context.Context, runID int64) (int64, error) {
 	}
 
 	if start == len(run.Steps) {
-		if err := w.Store.SetRunStatus(runID, store.RunStatusCompleted); err != nil {
+		if err := w.Store.SetRunStatus(runID, store.RunStatusCompleted, token); err != nil {
 			return runID, err
 		}
 		log.Info("run completed", "run", runID, "workflow", run.Workflow)
@@ -100,15 +106,15 @@ func (w *Worker) Resume(ctx context.Context, runID int64) (int64, error) {
 		attemptsBase[i] = st.Attempts
 	}
 	for i := start; i < len(run.Steps); i++ {
-		if err := w.Store.SetStepProgress(runID, i, store.StepStatusPending, attemptsBase[i], ""); err != nil {
+		if err := w.Store.SetStepProgress(runID, i, store.StepStatusPending, attemptsBase[i], "", token); err != nil {
 			return runID, err
 		}
 	}
 
-	if err := w.runSteps(ctx, log, runID, run.Workflow, wf.Steps[start:], attemptsBase[start:], start, outputs); err != nil {
+	if err := w.runSteps(ctx, log, runID, run.Workflow, wf.Steps[start:], attemptsBase[start:], start, outputs, token); err != nil {
 		return runID, err
 	}
-	if err := w.Store.SetRunStatus(runID, store.RunStatusCompleted); err != nil {
+	if err := w.Store.SetRunStatus(runID, store.RunStatusCompleted, token); err != nil {
 		return runID, err
 	}
 	log.Info("run completed", "run", runID, "workflow", run.Workflow)
@@ -196,4 +202,12 @@ func (w *Worker) RecoverFailed(ctx context.Context, limit int) (map[int64]error,
 		}
 	}
 	return errs, nil
+}
+
+func claimToken() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
 }

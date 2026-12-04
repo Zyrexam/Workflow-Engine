@@ -118,6 +118,37 @@ func TestPropCompletedNotClaimable(t *testing.T) {
 	})
 }
 
+func TestPropLeaseTokenFencing(t *testing.T) {
+	s := openTestStore(t)
+	checkProp(t, "leaseToken.fencesWrites", func(actualToken, staleToken string) bool {
+		id, err := s.CreateRun("wf", []string{"a"})
+		if err != nil {
+			return false
+		}
+		defer s.DeleteRun(id)
+		if actualToken == "" {
+			actualToken = "actual"
+		}
+		if staleToken == "" {
+			staleToken = "stale"
+		}
+		if _, err := s.db.Exec(`UPDATE runs SET lease_token=? WHERE id=?`, actualToken, id); err != nil {
+			return false
+		}
+		if actualToken == staleToken {
+			return s.SetStepProgress(id, 0, StepStatusRunning, 1, "", actualToken) == nil
+		}
+		if err := s.SetStepProgress(id, 0, StepStatusRunning, 1, "", staleToken); err == nil {
+			return false
+		}
+		if err := s.CompleteStep(id, 0, 1, `{"ok":true}`, staleToken); err == nil {
+			return false
+		}
+		return s.SetStepProgress(id, 0, StepStatusRunning, 1, "", actualToken) == nil &&
+			s.CompleteStep(id, 0, 1, `{"ok":true}`, actualToken) == nil
+	})
+}
+
 func TestPropLeaseAvailable(t *testing.T) {
 	checkProp(t, "leaseAvailable", func(token, holder, claimant string, expired bool, dead bool) bool {
 		expiresAt := time.Now().UTC().Add(time.Hour).Format("2006-01-02 15:04:05")
