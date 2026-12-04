@@ -3,7 +3,7 @@
 A durable, resumable workflow engine in Go. **Code is the source of truth.**
 
 ## Layout
-- `cmd/workflow` — CLI (thin). `internal/engine` — orchestration. `internal/store` — SQLite persistence.
+- `cmd/workflow`: CLI (thin). `internal/engine`: orchestration. `internal/store`: SQLite persistence.
 - `go.mod`, `SPEC.md`, `README.md`, `go-guide.md`, `examples/`.
 
 ## Invocation (@poteto-mode, always applied)
@@ -19,7 +19,7 @@ A durable, resumable workflow engine in Go. **Code is the source of truth.**
 ## Conventions
 - Idiomatic Go: small funcs, clear names, `error` last, `%w`, `errors.Is/As`, typed sentinels, `context` first arg, `defer`, no `panic`, `slog`. `gofmt` + `go vet`. `modernc.org/sqlite`, pure Go, no CGO.
 - **Single process; no distributed workers.** **Steps must be idempotent** (at-least-once, not exactly-once). Non-goals: exactly-once, UI, cron, multi-tenant.
-- Keep `CreateRun`/`CompleteStep` transactional; preserve atomic `ClaimRunForResume`, lease liveness, `SetRunStatus`, `SetStepProgress`, `Resume`, event-log, DLQ semantics. Don't break existing tests.
+- Keep `CreateRun`/`CompleteStep` transactional; preserve atomic `ClaimRunForResume`, lease liveness, `SetRunStatus`, `SetStepProgress`, `Resume`, event-log, DLQ semantics. `Worker.Store` is `engine.RunStore`. `schema_migrations`. Don't break existing tests.
 
 ## Every bug needs a property test
 - Turn **every bug fixed** into a **property test**, not just a one-off regression: invariant over generated inputs; both directions (holds-for-valid / rejected-invalid); no panic; boundary + unicode + huge-int safe. Stdlib `testing/quick.Check`, `testing.F`; `*_test.go`; `TestProp*`. Keep the regression too.

@@ -1,4 +1,4 @@
-# Workflow Engine — Spec
+# Workflow Engine. Spec
 
 ## Goal
 Durable, resumable job orchestration: define multi-step workflows, persist state, execute with retries and timeouts, resume after crash.
